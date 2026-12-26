@@ -1,0 +1,31 @@
+# EmoClip
+
+Lightweight native Win32 screen capture utility for Windows 10/11 x64. No bloat, just clipping.
+
+## Controls (v0.1.6)
+
+- **Ctrl+Alt+S**: select a screen region; release the mouse button to copy.
+- **Shift + release**: hold the selection for precision adjustment. Arrows adjust the end point; Shift+arrows adjust the start point; Ctrl increases the step to 10 px. Enter confirms.
+- **Alt**: hold after releasing the capture hotkey to highlight a visible window; click to capture its visible desktop bounds.
+- **Ctrl+Alt+V**: copy the last screenshot again from RAM.
+- **Esc / right-click**: cancel.
+
+EmoClip verifies clipboard writes, retries a busy clipboard without blocking the UI, retains the latest capture in RAM, and shows its own non-activating status notifications. No .NET, UWP, service, network or installation dependency. GDI capture of protected content, exclusive fullscreen and HDR may be limited. Window capture uses visible desktop pixels, not hidden window contents.
+
+## Build and tests
+
+From the repository root on Linux with clang, lld-link and Python 3 (once the source tree is uploaded):
+
+```sh
+bash EmoClip-src/build.sh
+python3 EmoClip-src/test_clipboard_model.py
+python3 EmoClip-src/test_precision_model.py
+```
+
+The build produces `EmoClip.exe` in the repository root. Host-side tests do not replace native Windows integration validation.
+
+## Roadmap
+
+- 0.1.7: clipboard formats and privacy controls
+- 0.1.8: portable settings and hotkeys
+- 0.2.0: stability and compatibility validation
