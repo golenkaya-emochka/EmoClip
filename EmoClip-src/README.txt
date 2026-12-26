@@ -1,4 +1,4 @@
-EmoClip v0.1.6 - Precision Update (Windows 10/11 x64)
+EmoClip v0.1.7 - Engineering Update (Windows 10/11 x64)
 
 Close the previous instance using its tray menu, then run EmoClip.exe.
 Ctrl+Alt+S: capture region; drag with LMB; release to copy.
@@ -39,9 +39,9 @@ Optional native stress test: close EmoClip, then from PowerShell in its director
   Start-Process .\EmoClip.exe -ArgumentList '--self-test' -Wait -PassThru
   Get-Content "$env:TEMP\EmoClip.log" -Tail 10
 WARNING: overwrites current clipboard 1000 times with synthetic test images.
-Exit code 0 = both formats verified 1000 times; 3 = failure; 4 = instance busy.
-Reports before/after GDI and USER resource counts for this clipboard-only test.
-Does not test overlay rendering, real capture, or native retry timer timing.
+Exit code 0 = both formats verified 1000 times and 32 snapshots with matching GDI counts; 3 = failure; 4 = instance busy.
+Reports GDI/USER counts and 32 actual desktop snapshots with GDI cleanup.
+Does not test overlay rendering or native retry timer timing.
 
 Manual busy clipboard test: in a separate PowerShell, run the following and
 capture while it holds the clipboard (no admin needed):
@@ -57,3 +57,11 @@ against a strict mock and verifies 1000 writes and failure/ownership scenarios.
 Not a substitute for the native Windows test.
 
 Precision geometry regression: python3 test_precision_model.py (Linux clang, ASan/UBSan).
+
+Engineering update: bounded tray recovery (20 attempts, 500 ms interval; no
+idle polling), cancel stale selection on display/DPI changes, guard delayed
+capture and toast timers, check message loop failure. Desktop surfaces limited
+to 384 MiB combined, independent of the existing 256 MiB cache cap. GDI cleanup
+and counts, cache bytes and QPC timings (microseconds) are logged per operation,
+not per mouse movement. Counts above baseline are diagnostic, not proof of leaks.
+No actual presentation latency measurement or HDR improvement.

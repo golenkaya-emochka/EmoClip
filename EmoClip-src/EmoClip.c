@@ -21,6 +21,7 @@ _Static_assert(sizeof(WNDCLASSEXW)==80 && sizeof(PAINTSTRUCT)==72 && sizeof(MSG)
 #define WM_CLOSE 16
 #define WM_ERASEBKGND 20
 #define WM_DISPLAYCHANGE 0x7e
+#define WM_DPICHANGED 0x02e0
 #define WM_KEYDOWN 0x100
 #define WM_SYSKEYDOWN 0x104
 #define WM_SYSKEYUP 0x105
@@ -47,6 +48,9 @@ _Static_assert(sizeof(WNDCLASSEXW)==80 && sizeof(PAINTSTRUCT)==72 && sizeof(MSG)
 #define TIMER_CAPTURE 1
 #define TIMER_COPY 2
 #define TIMER_TOAST 3
+#define TIMER_TRAY 4
+#define MAX_TRAY_RETRIES 20
+#define MAX_DESKTOP_BYTES (384ULL*1024*1024)
 #define ID_RETRY 3
 #define MAX_IMAGE_BYTES (256ULL*1024*1024)
 #define GMEM_MOVEABLE 2
@@ -65,6 +69,8 @@ API DWORD GetTempPathW(DWORD,WCHAR*);
 API HANDLE CreateFileW(const WCHAR*,DWORD,DWORD,void*,DWORD,DWORD,HANDLE);
 API BOOL WriteFile(HANDLE,const void*,DWORD,DWORD*,void*);
 API UPTR GetTickCount64(void);
+API BOOL QueryPerformanceCounter(long long*);
+API BOOL QueryPerformanceFrequency(long long*);
 API HGLOBAL GlobalAlloc(UINT,SIZE_T);
 API void *GlobalLock(HGLOBAL);
 API BOOL GlobalUnlock(HGLOBAL);
@@ -83,6 +89,7 @@ API WORD RegisterClassExW(const WNDCLASSEXW*);
 API HWND CreateWindowExW(DWORD,const WCHAR*,const WCHAR*,DWORD,int,int,int,int,HWND,HMENU,HINSTANCE,void*);
 API LRESULT DefWindowProcW(HWND,UINT,WPARAM,LPARAM);
 API BOOL DestroyWindow(HWND);
+API HWND GetCapture(void);
 API BOOL RegisterHotKey(HWND,int,UINT,UINT);
 API BOOL UnregisterHotKey(HWND,int);
 API UINT RegisterWindowMessageW(const WCHAR*);
@@ -174,6 +181,10 @@ typedef LONG (*DwmAttributeFn)(HWND,DWORD,void*,DWORD);
 static DwmAttributeFn dwmAttribute;
 static NOTIFYICONDATAW tray;
 static UINT taskbarCreated;
+static int trayRetries, captureQueued, placingOverlay, shuttingDown;
+static UPTR captureDue, toastDue;
+static long long qpcFrequency;
+static DWORD gdiBaseline,userBaseline;
 static const WCHAR title[]=L"EmoClip";
 /* Local diagnostic events only, no screenshot pixels, input text or window titles. */
 static WCHAR logpath[1024];
@@ -193,28 +204,49 @@ static void init_log(void){
     const WCHAR *name=L"EmoClip.log";while(*name)logpath[n++]=*name++;logpath[n]=0;
     HANDLE f=CreateFileW(logpath,0x40000000UL,3,NULL,2,0x80,NULL);
     if(f!=(HANDLE)-1)CloseHandle(f);
-    log_event("START v0.1.6");
+    log_event("START v0.1.7");
+}
+static void log_error(const char*,DWORD);
+static long long perf_now(void){long long t=0;return qpcFrequency>0 && QueryPerformanceCounter(&t)?t:0;}
+static void perf_log(const char *event,long long start){
+    long long end=perf_now();if(start>0 && end>=start){
+        UPTR ticks=(UPTR)(end-start),freq=(UPTR)qpcFrequency;
+        UPTR us=(ticks/freq)*1000000ULL+(ticks%freq)*1000000ULL/freq;
+        log_error(event,(DWORD)(us>0xffffffffULL?0xffffffffULL:us));
+    }
+}
+static void audit_resources(void){
+    DWORD g=GetGuiResources(GetCurrentProcess(),0),u=GetGuiResources(GetCurrentProcess(),1);
+    log_error("GDI_COUNT",g);log_error("USER_COUNT",u);
+    log_error("CACHE_BYTES",(DWORD)cachedBytes);
+    if(g>gdiBaseline)log_event("GDI_ABOVE_BASELINE");
+    if(u>userBaseline)log_event("USER_ABOVE_BASELINE");
+}
+static void release_surface(HDC dc,HBITMAP bmp,HGDIOBJ old){
+    /* Delete the memory DC first, so even a failed restore cannot leave the
+       owned bitmap selected into this DC. Never delete the borrowed old object. */
+    if(dc && old && old!=(HGDIOBJ)-1){HGDIOBJ result=SelectObject(dc,old);if(!result || result==(HGDIOBJ)-1)log_event("GDI_RESTORE_FAILED");}
+    if(dc && !DeleteDC(dc))log_event("GDI_DELETE_DC_FAILED");
+    if(bmp && !DeleteObject(bmp))log_event("GDI_DELETE_BITMAP_FAILED");
 }
 static void free_images(void){
-    if(frameDC && frameOld && frameOld!=(HGDIOBJ)-1) SelectObject(frameDC,frameOld);
-    if(frameBmp) DeleteObject(frameBmp);
-    if(frameDC) DeleteDC(frameDC);
-    frameDC=NULL;frameBmp=NULL;frameOld=NULL;framePixels=NULL;
-    if(origDC && origOld && origOld!=(HGDIOBJ)-1) SelectObject(origDC,origOld);
-    if(dimDC && dimOld && dimOld!=(HGDIOBJ)-1) SelectObject(dimDC,dimOld);
-    if(origBmp) DeleteObject(origBmp); if(dimBmp) DeleteObject(dimBmp);
-    if(origDC) DeleteDC(origDC); if(dimDC) DeleteDC(dimDC);
-    origDC=dimDC=NULL; origBmp=dimBmp=NULL; origOld=dimOld=NULL; origPixels=dimPixels=NULL;
+    GdiFlush();
+    release_surface(frameDC,frameBmp,frameOld);
+    release_surface(origDC,origBmp,origOld);
+    release_surface(dimDC,dimBmp,dimOld);
+    frameDC=origDC=dimDC=NULL;frameBmp=origBmp=dimBmp=NULL;
+    frameOld=origOld=dimOld=NULL;framePixels=origPixels=dimPixels=NULL;
 }
 static void finish(void){
     log_event("FINISH");
     int wasDragging=dragging||windowPressed; dragging=0; windowPressed=0; precision=0; windowMode=0; active=0;
-    if(wasDragging) ReleaseCapture();
+    if(wasDragging && GetCapture()==overlay) ReleaseCapture();
     int ownedFocus=(GetForegroundWindow()==overlay);
     ShowWindow(overlay,SW_HIDE);
     free_images();
     if(previous && ownedFocus) SetForegroundWindow(previous);
     previous=NULL;
+    audit_resources();
 }
 static int clamp(int x,int max){return x<0?0:x>max?max:x;}
 static POINT cursor(void){POINT p; p.x=p.y=0; GetCursorPos(&p); p.x=clamp(p.x-vx,vw); p.y=clamp(p.y-vy,vh); return p;}
@@ -338,7 +370,7 @@ static int write_clipboard(int guard){
 }
 static void append_w(WCHAR *dst,int *n,const WCHAR *s){while(*s && *n<98)dst[(*n)++]=*s++;dst[*n]=0;}
 static void append_num(WCHAR *dst,int *n,unsigned v){WCHAR rev[12];int k=0;do{rev[k++]=(WCHAR)(L'0'+v%10);v/=10;}while(v);while(k && *n<98)dst[(*n)++]=rev[--k];dst[*n]=0;}
-static void hide_toast(void){if(toast){KillTimer(host,TIMER_TOAST);ShowWindow(toast,SW_HIDE);}}
+static void hide_toast(void){toastDue=0;if(toast){KillTimer(host,TIMER_TOAST);ShowWindow(toast,SW_HIDE);}}
 static const WCHAR *toast_title(void){switch(toastKind){case 1:return L"EmoClip | Copied";case 2:return L"EmoClip | Retrying";case 3:return L"EmoClip | Copy failed";default:return L"EmoClip | No selection";}}
 static void show_toast(int kind,const WCHAR *detail,UINT ms){
     if(selftest || !toast)return;
@@ -349,7 +381,8 @@ static void show_toast(int kind,const WCHAR *detail,UINT ms){
     if(!GetMonitorInfoW(MonitorFromPoint(p,2),&mi))mi.rcWork=(RECT){0,0,GetSystemMetrics(0),GetSystemMetrics(1)};
     int w=290,h=66;SetWindowPos(toast,(HWND)-1,mi.rcWork.right-w-16,mi.rcWork.bottom-h-16,w,h,0x10|SWP_SHOWWINDOW);
     InvalidateRect(toast,NULL,0);UpdateWindow(toast);KillTimer(host,TIMER_TOAST);
-    if(!SetTimer(host,TIMER_TOAST,ms,NULL))ShowWindow(toast,SW_HIDE);
+    toastDue=GetTickCount64()+ms;
+    if(!SetTimer(host,TIMER_TOAST,ms,NULL))hide_toast();
 }
 static void stop_copy(void){pending=0;KillTimer(host,TIMER_COPY);}
 static void cancel_copy(void){if(pending){stop_copy();log_event("COPY_RETRY_CANCELLED");}}
@@ -357,7 +390,8 @@ static void copy_attempt(void){
     if(!pending)return;
     if(attempts && GetTickCount64()>=deadline){stop_copy();log_event("COPY_TIMEOUT_CACHE_RETAINED");show_toast(3,L"Saved in RAM | retry from tray",2200);return;}
     attempts++;
-    int result=write_clipboard(attempts>1);
+    long long t=perf_now();int result=write_clipboard(attempts>1);
+    perf_log("CLIPBOARD_ATTEMPT_US",t);
     if(result>0){stop_copy();log_event(result==1?"COPY_VERIFIED_DIB_V5":"COPY_VERIFIED_DIB");show_toast(1,result==1?L"Verified":L"Verified (DIB)",1000);return;}
     if(result==0 && GetTickCount64()<deadline){if(attempts==1){show_toast(2,L"Clipboard busy | trying again",2000);if(!SetTimer(host,TIMER_COPY,50,NULL)){stop_copy();log_event("COPY_TIMER_FAILED");show_toast(3,L"Saved in RAM | retry from tray",2200);}}return;}
     stop_copy();log_event(result==-3?"CLIPBOARD_CHANGED_CACHE_RETAINED":"COPY_FAILED_CACHE_RETAINED");
@@ -381,9 +415,12 @@ static LRESULT toast_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
         }EndPaint(hwnd,&ps);return 0;
     }return DefWindowProcW(hwnd,m,wp,lp);
 }
+static int desktop_size_ok(int w,int h){return w>0 && h>0 && (SIZE_T)w*h<=MAX_DESKTOP_BYTES/12;}
+static int desktop_unchanged(void){return vx==GetSystemMetrics(76) && vy==GetSystemMetrics(77) && vw==GetSystemMetrics(78) && vh==GetSystemMetrics(79);}
 static int snapshot(void){
     vx=GetSystemMetrics(76); vy=GetSystemMetrics(77); vw=GetSystemMetrics(78); vh=GetSystemMetrics(79);
-    if(vw<=0 || vh<=0 || (SIZE_T)vw*vh>0x0fffffffULL) return 0;
+    if(!desktop_size_ok(vw,vh)){log_event("DESKTOP_SIZE_LIMIT");return 0;}
+    log_error("DESKTOP_BUFFER_BYTES",(DWORD)((SIZE_T)vw*vh*12));
     HDC screen=GetDC(NULL); if(!screen)return 0;
     BITMAPINFO bi={{sizeof(BITMAPINFOHEADER),vw,-vh,1,32,0,0,0,0,0,0},{0}};
     origDC=CreateCompatibleDC(screen); dimDC=CreateCompatibleDC(screen); frameDC=CreateCompatibleDC(screen);
@@ -399,7 +436,7 @@ static int snapshot(void){
         }
     }
     GdiFlush(); ReleaseDC(NULL,screen);
-    if(!ok){free_images();return 0;}
+    if(!ok || !desktop_unchanged()){free_images();return 0;}
     SIZE_T n=(SIZE_T)vw*vh;
     for(SIZE_T i=0;i<n;i++) framePixels[i]=dimPixels[i]=(origPixels[i]&0x00fefefeUL)>>1;
     drawn=(RECT){0,0,0,0};labelRect=drawn;
@@ -410,17 +447,20 @@ static void start(void){
     cancel_copy();hide_toast();
     log_event("CAPTURE_START");
     previous=GetForegroundWindow();
-    if(!snapshot()){log_event("SNAPSHOT_FAILED");previous=NULL;MessageBoxW(host,L"Unable to capture the desktop.",title,MB_ICONERROR);return;}
+    long long t=perf_now();
+    if(!snapshot()){perf_log("SNAPSHOT_US",t);log_event("SNAPSHOT_FAILED");previous=NULL;audit_resources();show_toast(3,L"Desktop capture failed | see log",2500);return;}
+    perf_log("SNAPSHOT_US",t);
     log_event("SNAPSHOT_OK");
     windowCount=0;EnumWindows(collect_window,0);
     active=1; dragging=0; precision=0;windowMode=0;windowPressed=0;
-    if(!SetWindowPos(overlay,(HWND)-1,vx,vy,vw,vh,SWP_SHOWWINDOW)){log_event("SHOW_FAILED");finish();return;}
+    placingOverlay=1;BOOL shown=SetWindowPos(overlay,(HWND)-1,vx,vy,vw,vh,SWP_SHOWWINDOW);placingOverlay=0;
+    if(!shown){log_event("SHOW_FAILED");if(active)finish();return;}
     if(!active)return;
     if(SetForegroundWindow(overlay))log_event("FOREGROUND_OK");else log_event("FOREGROUND_DENIED");
     if(!active)return;
     SetFocus(overlay);
     InvalidateRect(overlay,NULL,0); UpdateWindow(overlay);
-    log_event("OVERLAY_SHOWN");
+    log_event("OVERLAY_SHOWN");perf_log("CAPTURE_READY_US",t);
 }
 /* A pixel is either dimmed, original, or a white one-pixel border.
    Split the old/new rectangles at their inner and outer boundaries. Each
@@ -495,7 +535,8 @@ static void paint(HWND hwnd){
     EndPaint(hwnd,&ps);
 }
 static void accept_region(RECT r){
-    int ok=cache_region(r);finish();
+    if(!desktop_unchanged()){log_event("DISPLAY_CHANGED_BEFORE_CROP");finish();return;}
+    long long t=perf_now();int ok=cache_region(r);perf_log("CROP_US",t);finish();
     if(ok>0)begin_copy();else if(ok<0)show_toast(3,L"New capture not saved | see log",2500);else show_toast(4,L"Empty selection | not copied",1000);
 }
 static LRESULT overlay_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
@@ -538,10 +579,26 @@ static LRESULT overlay_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     case WM_CAPTURECHANGED:if(active && (dragging||windowPressed)){log_event("MOUSE_CAPTURE_LOST");finish();}return 0;
     case WM_CANCELMODE:if(active){log_event("CANCEL_MODE");finish();}return 0;
     case WM_ACTIVATE:if(active && (wp&0xffff)==0){log_event("OVERLAY_DEACTIVATED");finish();}break;
-    case WM_DISPLAYCHANGE:if(active)finish();return 0;
+    case WM_DISPLAYCHANGE:if(active){log_event("DISPLAY_CHANGE_CANCEL");finish();}return 0;
+    case WM_DPICHANGED:if(active && !placingOverlay){log_event("DPI_CHANGE_CANCEL");finish();}return 0;
     }
     return DefWindowProcW(hwnd,m,wp,lp);
 }
+static void cancel_capture_timer(void){captureQueued=0;KillTimer(host,TIMER_CAPTURE);}
+static void queue_capture(void){
+    cancel_capture_timer();captureQueued=1;captureDue=GetTickCount64()+180;
+    if(!SetTimer(host,TIMER_CAPTURE,180,NULL)){captureQueued=0;log_event("CAPTURE_TIMER_FAILED");start();}
+}
+static void tray_try(void){
+    if(shuttingDown)return;
+    if(Shell_NotifyIconW(0,&tray) || Shell_NotifyIconW(1,&tray)){
+        KillTimer(host,TIMER_TRAY);trayRetries=0;log_event("TRAY_READY");return;
+    }
+    if(++trayRetries>=MAX_TRAY_RETRIES || !SetTimer(host,TIMER_TRAY,500,NULL)){
+        KillTimer(host,TIMER_TRAY);trayRetries=0;log_event("TRAY_RECOVERY_FAILED");
+    }else if(trayRetries==1)log_event("TRAY_RETRY");
+}
+static void tray_restore(void){KillTimer(host,TIMER_TRAY);trayRetries=0;tray_try();}
 static void menu(void){
     POINT p; GetCursorPos(&p); HMENU h=CreatePopupMenu();if(!h)return;
     AppendMenuW(h,0,ID_CAPTURE,L"Capture region (Ctrl+Alt+S)");
@@ -550,19 +607,26 @@ static void menu(void){
     SetForegroundWindow(host);
     UINT cmd=TrackPopupMenu(h,0x100|2|0x80,p.x,p.y,0,host,NULL);
     DestroyMenu(h); PostMessageW(host,0,0,0);
-    if(cmd==ID_CAPTURE)SetTimer(host,1,180,NULL); else if(cmd==ID_RETRY){if(active)finish();begin_copy();}else if(cmd==ID_EXIT)DestroyWindow(host);
+    if(cmd==ID_CAPTURE)queue_capture(); else if(cmd==ID_RETRY){if(active)finish();begin_copy();}else if(cmd==ID_EXIT)DestroyWindow(host);
 }
 static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
-    if(taskbarCreated && m==taskbarCreated){Shell_NotifyIconW(0,&tray);return 0;}
+    if(taskbarCreated && m==taskbarCreated){log_event("TASKBAR_CREATED");tray_restore();return 0;}
     switch(m){
     case WM_HOTKEY:if(wp==1){
-        log_event("HOTKEY");KillTimer(hwnd,1);
-        if(active){log_event("HOTKEY_RECOVER_ACTIVE");finish();if(!SetTimer(hwnd,1,180,NULL)){log_event("TIMER_FAILED");start();}}
+        log_event("HOTKEY");cancel_capture_timer();
+        if(active){log_event("HOTKEY_RECOVER_ACTIVE");finish();queue_capture();}
         else start();
     }else if(wp==2){log_event("HOTKEY_RETRY");if(active)finish();begin_copy();}return 0;
-    case WM_TRAY:if(lp==WM_RBUTTONUP || lp==WM_CONTEXTMENU)menu();else if(lp==WM_LBUTTONUP)SetTimer(hwnd,1,180,NULL);return 0;
-    case WM_TIMER:if(wp==TIMER_CAPTURE){log_event("DELAYED_CAPTURE");KillTimer(hwnd,TIMER_CAPTURE);start();}else if(wp==TIMER_COPY)copy_attempt();else if(wp==TIMER_TOAST)hide_toast();return 0;
-    case WM_DESTROY:log_event("EXIT");if(active)finish(); cancel_copy();hide_toast();free_cache(); UnregisterHotKey(hwnd,1);UnregisterHotKey(hwnd,2);if(toast)DestroyWindow(toast); Shell_NotifyIconW(2,&tray); if(overlay)DestroyWindow(overlay);PostQuitMessage(0);return 0;
+    case WM_TRAY:if(lp==WM_RBUTTONUP || lp==WM_CONTEXTMENU)menu();else if(lp==WM_LBUTTONUP)queue_capture();return 0;
+    case WM_DISPLAYCHANGE:log_event("DISPLAY_CHANGE");cancel_capture_timer();if(active)finish();hide_toast();return 0;
+    case WM_DPICHANGED:log_event("HOST_DPI_CHANGE");cancel_capture_timer();if(active && !placingOverlay)finish();hide_toast();return 0;
+    case WM_TIMER:
+        if(wp==TIMER_CAPTURE && captureQueued && GetTickCount64()>=captureDue){log_event("DELAYED_CAPTURE");cancel_capture_timer();start();}
+        else if(wp==TIMER_COPY)copy_attempt();
+        else if(wp==TIMER_TOAST && toastDue && GetTickCount64()>=toastDue)hide_toast();
+        else if(wp==TIMER_TRAY && trayRetries)tray_try();
+        return 0;
+    case WM_DESTROY:shuttingDown=1;log_event("EXIT");cancel_capture_timer();KillTimer(hwnd,TIMER_TRAY);if(active)finish();else free_images();cancel_copy();hide_toast();free_cache();audit_resources(); UnregisterHotKey(hwnd,1);UnregisterHotKey(hwnd,2);if(toast)DestroyWindow(toast); Shell_NotifyIconW(2,&tray); if(overlay)DestroyWindow(overlay);PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(hwnd,m,wp,lp);
 }
@@ -591,7 +655,12 @@ static int run_selftest(void){
     free_cache();log_error("SELFTEST_VERIFIED_DIB",passed);log_error("SELFTEST_VERIFIED_BOTH",both);
     log_error("SELFTEST_GDI_BEFORE",gdi0);log_error("SELFTEST_GDI_AFTER",GetGuiResources(GetCurrentProcess(),0));
     log_error("SELFTEST_USER_BEFORE",user0);log_error("SELFTEST_USER_AFTER",GetGuiResources(GetCurrentProcess(),1));
-    int ok=passed==1000 && both==1000;log_event(ok?"SELFTEST_PASS":"SELFTEST_FAIL");return ok?0:3;
+    int captures=0;DWORD before=GetGuiResources(GetCurrentProcess(),0);
+    for(int i=0;i<32;i++){if(!snapshot())break;free_images();captures++;}
+    DWORD after=GetGuiResources(GetCurrentProcess(),0);
+    log_error("SELFTEST_SNAPSHOTS",captures);log_error("SELFTEST_CAPTURE_GDI_BEFORE",before);log_error("SELFTEST_CAPTURE_GDI_AFTER",after);
+    int ok=passed==1000 && both==1000 && captures==32 && before==after;
+    log_event(ok?"SELFTEST_PASS":"SELFTEST_FAIL");return ok?0:3;
 }
 void entry(void){
     init_dpi();
@@ -601,6 +670,7 @@ void entry(void){
     HANDLE mutex=CreateMutexW(NULL,0,L"Local\\EmoClip.Singleton.1");
     if(!mutex || GetLastError()==183){if(mutex)CloseHandle(mutex);ExitProcess(wantTest?4:0);}
     init_log();
+    if(!QueryPerformanceFrequency(&qpcFrequency))qpcFrequency=0;
     HINSTANCE inst=GetModuleHandleW(NULL);
     HICON icon=LoadIconW(inst,RES(101));
     if(!icon)icon=LoadIconW(NULL,RES(32512));
@@ -616,6 +686,7 @@ void entry(void){
     overlay=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,L"EmoClip.Overlay",title,WS_POPUP,0,0,0,0,NULL,NULL,inst,NULL);
     toast=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|0x08000000|0x20,L"EmoClip.Toast",title,WS_POPUP,0,0,0,0,NULL,NULL,inst,NULL);
     if(!host || !overlay || !toast){MessageBoxW(NULL,L"Unable to initialize the capture windows.",title,MB_ICONERROR);ExitProcess(1);}
+    gdiBaseline=GetGuiResources(GetCurrentProcess(),0);userBaseline=GetGuiResources(GetCurrentProcess(),1);
     if(wantTest){int code=run_selftest();CloseHandle(mutex);ExitProcess(code);}
     if(!RegisterHotKey(host,1,MOD_CTRL_ALT_NOREPEAT,'S')){log_event("HOTKEY_REGISTER_FAILED");MessageBoxW(NULL,L"Ctrl+Alt+S is already in use. Close the conflicting program and restart EmoClip.",title,MB_ICONERROR);ExitProcess(2);}
     log_event("HOTKEY_REGISTERED");
@@ -624,7 +695,8 @@ void entry(void){
     tray.cbSize=sizeof(tray);tray.hWnd=host;tray.uID=1;tray.uFlags=1|2|4;tray.uCallbackMessage=WM_TRAY;tray.hIcon=small;
     const WCHAR *tip=L"EmoClip | Ctrl+Alt+S / retry from tray";for(int i=0;tip[i];i++)tray.szTip[i]=tip[i];
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
-    Shell_NotifyIconW(0,&tray);
-    MSG msg; while(GetMessageW(&msg,NULL,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
-    CloseHandle(mutex);ExitProcess(0);
+    tray_restore();
+    MSG msg;BOOL status;while((status=GetMessageW(&msg,NULL,0,0))>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+    if(status<0){log_error("MESSAGE_LOOP_FAILED",GetLastError());DestroyWindow(host);}
+    CloseHandle(mutex);ExitProcess(status<0?5:0);
 }

@@ -28,11 +28,11 @@ for i in range(count):
     out+=resource(3,rid,image)
     group+=s.pack('<BBBBHHIH',width,height,colors,reserved,planes or 1,bpp,size,rid)
 out+=resource(14,101,group)
-strings={'FileDescription':'EmoClip - Region Capture','FileVersion':'0.1.6.0','ProductName':'EmoClip','ProductVersion':'0.1.6','InternalName':'EmoClip','OriginalFilename':'EmoClip.exe','LegalCopyright':'EmoClip project, 2026'}
+strings={'FileDescription':'EmoClip - Region Capture','FileVersion':'0.1.7.0','ProductName':'EmoClip','ProductVersion':'0.1.7','InternalName':'EmoClip','OriginalFilename':'EmoClip.exe','LegalCopyright':'EmoClip project, 2026'}
 table=block('040904B0',children=[block(k,w(v),text=True) for k,v in strings.items()],text=True)
 string_info=block('StringFileInfo',children=[table],text=True)
 var_info=block('VarFileInfo',children=[block('Translation',s.pack('<HH',0x409,1200))],text=True)
-fixed=s.pack('<13I',0xFEEF04BD,0x10000,1,0x60000,1,0x60000,0x3f,0,0x40004,1,0,0,0)
+fixed=s.pack('<13I',0xFEEF04BD,0x10000,1,0x70000,1,0x70000,0x3f,0,0x40004,1,0,0,0)
 version=block('VS_VERSION_INFO',fixed,[string_info,var_info])
 out+=resource(16,1,version)
 Path(sys.argv[1]).write_bytes(out)

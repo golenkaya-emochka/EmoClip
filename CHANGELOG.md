@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7 - Engineering Update
+- Bounded tray recovery and stale timer guards.
+- Cancel capture on display/DPI changes; limit desktop surface allocation.
+- GDI cleanup audit and QPC operation timings.
+- Native self-test adds 32 desktop snapshots; host engineering regression.
+
 ## 0.1.6 - Precision Update
 - Live selection dimensions.
 - Optional keyboard precision mode and visible-window capture.
