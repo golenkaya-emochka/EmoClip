@@ -1,0 +1,25 @@
+name: Build and test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang lld python3
+      - name: Clipboard regression
+        run: python3 EmoClip-src/test_clipboard_model.py
+      - name: Precision regression
+        run: python3 EmoClip-src/test_precision_model.py
+      - name: Build Win64 EXE
+        run: bash EmoClip-src/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EmoClip-win64
+          path: EmoClip.exe
+          if-no-files-found: error

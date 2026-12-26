@@ -14,7 +14,7 @@ EmoClip verifies clipboard writes, retries a busy clipboard without blocking the
 
 ## Build and tests
 
-From the repository root on Linux with clang, lld-link and Python 3 (once the source tree is uploaded):
+From the repository root on Linux with clang, lld-link and Python 3:
 
 ```sh
 bash EmoClip-src/build.sh
@@ -22,7 +22,7 @@ python3 EmoClip-src/test_clipboard_model.py
 python3 EmoClip-src/test_precision_model.py
 ```
 
-The build produces `EmoClip.exe` in the repository root. Host-side tests do not replace native Windows integration validation.
+The build produces `EmoClip.exe` in the repository root. See [the full documentation](EmoClip-src/README.txt) for diagnostics, limitations and the native Windows clipboard stress test. The tests exercise production functions against a host-side model; native Windows integration still needs validation.
 
 ## Roadmap
 
