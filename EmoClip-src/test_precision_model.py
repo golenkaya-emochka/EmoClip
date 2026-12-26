@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess, tempfile, os
 s=Path(__file__).with_name('EmoClip.c').read_text()
-clamp=s[s.index('static int clamp('):s.index('static POINT cursor(')]
+clamp=s[s.index('static int clamp('):s.index('static int cursor(')]
 geom=s[s.index('static int valid_rect('):s.index('static int equal_w(')]
 paint=s[s.index('static int pixel_state('):s.index('static void compose_cell(')]
 prefix='''#include <assert.h>\n#include <stdio.h>\n#include <stdlib.h>\ntypedef struct {int x,y;} POINT;\ntypedef struct {int left,top,right,bottom;} RECT;\nstatic int vx=-64,vy=-32,vw=128,vh=96,windowCount;\nstatic RECT windowRects[512];\n'''

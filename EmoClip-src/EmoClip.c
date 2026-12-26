@@ -21,6 +21,9 @@ _Static_assert(sizeof(WNDCLASSEXW)==80 && sizeof(PAINTSTRUCT)==72 && sizeof(MSG)
 #define WM_CLOSE 16
 #define WM_ERASEBKGND 20
 #define WM_DISPLAYCHANGE 0x7e
+#define WM_POWERBROADCAST 0x218
+#define PBT_APMSUSPEND 4
+#define PBT_APMRESUMEAUTOMATIC 18
 #define WM_DPICHANGED 0x02e0
 #define WM_KEYDOWN 0x100
 #define WM_SYSKEYDOWN 0x104
@@ -132,6 +135,7 @@ API HANDLE SetClipboardData(UINT,HANDLE);
 API BOOL CloseClipboard(void);
 API HANDLE GetClipboardData(UINT);
 API DWORD GetClipboardSequenceNumber(void);
+API HWND GetClipboardOwner(void);
 API HANDLE MonitorFromPoint(POINT,DWORD);
 typedef struct { DWORD cbSize; RECT rcMonitor,rcWork; DWORD dwFlags; } MONITORINFO;
 API BOOL GetMonitorInfoW(HANDLE,MONITORINFO*);
@@ -162,9 +166,10 @@ API BOOL Shell_NotifyIconW(DWORD,NOTIFYICONDATAW*);
 static HWND host,overlay,previous,toast;
 static HGLOBAL cached;
 static SIZE_T cachedBytes;
-static int cachedW,cachedH,pending,attempts,toastKind,retryRegistered,selftest;
-static UPTR deadline;
+static int cachedW,cachedH,pending,attempts,toastKind,retryRegistered,selftest,copyInProgress;
+static UPTR deadline,copyDue;
 static DWORD initialSequence;
+static HWND initialOwner;
 static WCHAR toastLine[100];
 static HDC origDC,dimDC,frameDC;
 static HBITMAP origBmp,dimBmp,frameBmp;
@@ -204,7 +209,7 @@ static void init_log(void){
     const WCHAR *name=L"EmoClip.log";while(*name)logpath[n++]=*name++;logpath[n]=0;
     HANDLE f=CreateFileW(logpath,0x40000000UL,3,NULL,2,0x80,NULL);
     if(f!=(HANDLE)-1)CloseHandle(f);
-    log_event("START v0.1.7");
+    log_event("START v0.1.7.1");
 }
 static void log_error(const char*,DWORD);
 static long long perf_now(void){long long t=0;return qpcFrequency>0 && QueryPerformanceCounter(&t)?t:0;}
@@ -239,8 +244,8 @@ static void free_images(void){
 }
 static void finish(void){
     log_event("FINISH");
-    int wasDragging=dragging||windowPressed; dragging=0; windowPressed=0; precision=0; windowMode=0; active=0;
-    if(wasDragging && GetCapture()==overlay) ReleaseCapture();
+    dragging=0; windowPressed=0; precision=0; windowMode=0; active=0;
+    if(GetCapture()==overlay && !ReleaseCapture())log_event("RELEASE_CAPTURE_FAILED");
     int ownedFocus=(GetForegroundWindow()==overlay);
     ShowWindow(overlay,SW_HIDE);
     free_images();
@@ -249,7 +254,15 @@ static void finish(void){
     audit_resources();
 }
 static int clamp(int x,int max){return x<0?0:x>max?max:x;}
-static POINT cursor(void){POINT p; p.x=p.y=0; GetCursorPos(&p); p.x=clamp(p.x-vx,vw); p.y=clamp(p.y-vy,vh); return p;}
+static int cursor(POINT *p){
+    if(!GetCursorPos(p))return 0;
+    p->x=clamp(p->x-vx,vw);p->y=clamp(p->y-vy,vh);return 1;
+}
+static int acquire_mouse(HWND hwnd){
+    SetCapture(hwnd);
+    /* SetCapture returns the previous owner, not a success flag. */
+    return GetCapture()==hwnd;
+}
 static RECT region(void){RECT r; r.left=a.x<b.x?a.x:b.x; r.right=a.x>b.x?a.x:b.x; r.top=a.y<b.y?a.y:b.y; r.bottom=a.y>b.y?a.y:b.y; return r;}
 /* Geometry shared with the host-side regression test. Screen rectangles are
    translated to the frozen desktop, then clipped before they can be sampled. */
@@ -298,6 +311,7 @@ static void log_error(const char *event,DWORD err){
     while(k)buf[n++]=rev[--k];buf[n]=0;log_event(buf);
 }
 static int cache_region(RECT r){
+    if(r.left<0 || r.top<0 || r.right<0 || r.bottom<0 || r.left>vw || r.top>vh || r.right>vw || r.bottom>vh || !origPixels){log_event("CROP_OUT_OF_BOUNDS");return -1;}
     int w=r.right-r.left,h=r.bottom-r.top;
     if(w<1 || h<1){log_event("EMPTY_REGION");return 0;}
     SIZE_T pixels=(SIZE_T)w*h,bytes=40+pixels*4;
@@ -308,7 +322,7 @@ static int cache_region(RECT r){
     if(!hdr){log_error("CACHE_LOCK_FAILED",GetLastError());GlobalFree(mem);return -1;}
     *hdr=(BITMAPINFOHEADER){40,w,h,1,32,0,(DWORD)(pixels*4),0,0,0,0};
     DWORD *out=(DWORD*)(hdr+1);
-    GdiFlush();
+    if(!GdiFlush()){log_event("CROP_GDI_FLUSH_FAILED");GlobalUnlock(mem);GlobalFree(mem);return -1;}
     for(int y=0;y<h;y++){
         const DWORD *src=origPixels+(SIZE_T)(r.bottom-1-y)*vw+r.left;
         for(int x=0;x<w;x++)out[(SIZE_T)y*w+x]=src[x]|0xff000000UL;
@@ -353,7 +367,7 @@ static int write_clipboard(int guard){
     /* A busy clipboard must not cause repeated large allocations. */
     if(!OpenClipboard(host)){DWORD err=GetLastError();GlobalUnlock(cached);if(attempts==1)log_error("CLIPBOARD_BUSY",err);return 0;}
     int result=0;
-    if(guard && GetClipboardSequenceNumber()!=initialSequence){result=-3;goto done;}
+    if(guard && (!initialSequence || GetClipboardSequenceNumber()!=initialSequence || GetClipboardOwner()!=initialOwner)){result=-3;goto done;}
     dib=make_copy(src,0);if(!dib){log_error("DIB_ALLOC_FAILED",GetLastError());result=-2;goto done;}
     v5=make_copy(src,1);if(!v5)log_event("V5_ALLOC_FAILED");
     if(!EmptyClipboard()){log_error("EMPTY_CLIPBOARD_FAILED",GetLastError());goto done;}
@@ -363,7 +377,22 @@ static int write_clipboard(int guard){
     if(v5){if(SetClipboardData(CF_DIBV5,v5)){v5=NULL;v5set=1;}else log_error("SET_V5_FAILED",GetLastError());}
     if(!verify_format(CF_DIB,src)){log_event("VERIFY_DIB_FAILED");result=-1;goto done;}
     result=2;
-    if(v5set){if(verify_format(CF_DIBV5,src))result=1;else log_event("VERIFY_V5_FAILED");}
+    if(v5set){
+        if(verify_format(CF_DIBV5,src))result=1;
+        else{
+            /* An advertised but invalid V5 can be preferred by a paste target.
+               Remove it and publish a fresh, verified DIB while still owning
+               the open clipboard. Allocate before clearing the existing data. */
+            log_event("VERIFY_V5_FAILED");result=-1;
+            dib=make_copy(src,0);
+            if(!dib){log_event("V5_FALLBACK_ALLOC_FAILED");goto done;}
+            if(!EmptyClipboard()){log_error("V5_FALLBACK_EMPTY_FAILED",GetLastError());goto done;}
+            if(!SetClipboardData(CF_DIB,dib)){log_error("V5_FALLBACK_SET_FAILED",GetLastError());goto done;}
+            dib=NULL;
+            if(verify_format(CF_DIB,src)){result=2;log_event("V5_FALLBACK_VERIFIED_DIB");}
+            else log_event("V5_FALLBACK_VERIFY_FAILED");
+        }
+    }
  done:
     if(!CloseClipboard()){log_error("CLOSE_CLIPBOARD_FAILED",GetLastError());if(result>0)result=-1;}
     if(dib)GlobalFree(dib);if(v5)GlobalFree(v5);GlobalUnlock(cached);return result;
@@ -384,22 +413,30 @@ static void show_toast(int kind,const WCHAR *detail,UINT ms){
     toastDue=GetTickCount64()+ms;
     if(!SetTimer(host,TIMER_TOAST,ms,NULL))hide_toast();
 }
-static void stop_copy(void){pending=0;KillTimer(host,TIMER_COPY);}
+static void stop_copy(void){pending=0;copyDue=0;KillTimer(host,TIMER_COPY);}
 static void cancel_copy(void){if(pending){stop_copy();log_event("COPY_RETRY_CANCELLED");}}
 static void copy_attempt(void){
-    if(!pending)return;
-    if(attempts && GetTickCount64()>=deadline){stop_copy();log_event("COPY_TIMEOUT_CACHE_RETAINED");show_toast(3,L"Saved in RAM | retry from tray",2200);return;}
+    if(!pending || copyInProgress)return;
+    UPTR now=GetTickCount64();
+    if(copyDue && now<copyDue)return;
+    if(attempts && now>=deadline){stop_copy();log_event("COPY_TIMEOUT_CACHE_RETAINED");show_toast(3,L"Saved in RAM | retry from tray",2200);return;}
     attempts++;
-    long long t=perf_now();int result=write_clipboard(attempts>1);
+    copyInProgress=1;long long t=perf_now();int result=write_clipboard(attempts>1);copyInProgress=0;
+    if(!pending)return; /* cancelled while a synchronous clipboard API ran */
     perf_log("CLIPBOARD_ATTEMPT_US",t);
     if(result>0){stop_copy();log_event(result==1?"COPY_VERIFIED_DIB_V5":"COPY_VERIFIED_DIB");show_toast(1,result==1?L"Verified":L"Verified (DIB)",1000);return;}
-    if(result==0 && GetTickCount64()<deadline){if(attempts==1){show_toast(2,L"Clipboard busy | trying again",2000);if(!SetTimer(host,TIMER_COPY,50,NULL)){stop_copy();log_event("COPY_TIMER_FAILED");show_toast(3,L"Saved in RAM | retry from tray",2200);}}return;}
+    if(result==0 && GetTickCount64()<deadline){
+        copyDue=GetTickCount64()+50;
+        if(attempts==1){show_toast(2,L"Clipboard busy | trying again",2000);if(!SetTimer(host,TIMER_COPY,50,NULL)){stop_copy();log_event("COPY_TIMER_FAILED");show_toast(3,L"Saved in RAM | retry from tray",2200);}}
+        return;
+    }
     stop_copy();log_event(result==-3?"CLIPBOARD_CHANGED_CACHE_RETAINED":"COPY_FAILED_CACHE_RETAINED");
     show_toast(3,result==-3?L"Clipboard changed | retry from tray":L"Saved in RAM | retry from tray",2500);
 }
 static void begin_copy(void){
+    if(copyInProgress)return;
     cancel_copy();if(!cached){show_toast(4,L"No screenshot in RAM",1200);return;}
-    initialSequence=GetClipboardSequenceNumber();attempts=0;deadline=GetTickCount64()+2000;pending=1;copy_attempt();
+    initialSequence=GetClipboardSequenceNumber();initialOwner=GetClipboardOwner();attempts=0;copyDue=0;deadline=GetTickCount64()+2000;pending=1;copy_attempt();
 }
 static LRESULT toast_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     if(m==0x84)return -1; /* HTTRANSPARENT */
@@ -435,7 +472,8 @@ static int snapshot(void){
             if(!ok) ok=BitBlt(origDC,0,0,vw,vh,screen,vx,vy,SRCCOPY);
         }
     }
-    GdiFlush(); ReleaseDC(NULL,screen);
+    if(!GdiFlush()){ok=0;log_event("SNAPSHOT_GDI_FLUSH_FAILED");}
+    if(!ReleaseDC(NULL,screen))log_event("SCREEN_DC_RELEASE_FAILED");
     if(!ok || !desktop_unchanged()){free_images();return 0;}
     SIZE_T n=(SIZE_T)vw*vh;
     for(SIZE_T i=0;i<n;i++) framePixels[i]=dimPixels[i]=(origPixels[i]&0x00fefefeUL)>>1;
@@ -443,6 +481,7 @@ static int snapshot(void){
     return 1;
 }
 static void start(void){
+    if(copyInProgress || shuttingDown)return;
     if(active){log_event("START_IGNORED_ACTIVE");return;}
     cancel_copy();hide_toast();
     log_event("CAPTURE_START");
@@ -454,9 +493,10 @@ static void start(void){
     windowCount=0;EnumWindows(collect_window,0);
     active=1; dragging=0; precision=0;windowMode=0;windowPressed=0;
     placingOverlay=1;BOOL shown=SetWindowPos(overlay,(HWND)-1,vx,vy,vw,vh,SWP_SHOWWINDOW);placingOverlay=0;
-    if(!shown){log_event("SHOW_FAILED");if(active)finish();return;}
+    if(!shown){log_event("SHOW_FAILED");if(active)finish();show_toast(3,L"Capture window failed | try again",1800);return;}
     if(!active)return;
-    if(SetForegroundWindow(overlay))log_event("FOREGROUND_OK");else log_event("FOREGROUND_DENIED");
+    if(SetForegroundWindow(overlay) || GetForegroundWindow()==overlay)log_event("FOREGROUND_OK");
+    else{log_event("FOREGROUND_DENIED");if(active)finish();show_toast(3,L"Capture focus denied | try again",1800);return;}
     if(!active)return;
     SetFocus(overlay);
     InvalidateRect(overlay,NULL,0); UpdateWindow(overlay);
@@ -544,23 +584,32 @@ static LRESULT overlay_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     case WM_PAINT:paint(hwnd);return 0;
     case WM_ERASEBKGND:return 1;
     case WM_LBUTTONDOWN:
-        if(active){
-            if(windowMode){RECT r=pick_window(cursor());if(valid_rect(r)){windowPressed=1;SetCapture(hwnd);update_selection(hwnd,r);}return 0;}
-            precision=0;log_event("DRAG_START");a=b=cursor();dragging=1;SetCapture(hwnd);update_selection(hwnd,region());
+        if(active && !dragging && !windowPressed){
+            POINT p;if(!cursor(&p)){log_event("CURSOR_UNAVAILABLE");finish();return 0;}
+            RECT r=windowMode?pick_window(p):(RECT){p.x,p.y,p.x,p.y};
+            if(windowMode && !valid_rect(r))return 0;
+            if(!acquire_mouse(hwnd)){log_event("MOUSE_CAPTURE_FAILED");if(active)finish();show_toast(3,L"Mouse capture failed | try again",1800);return 0;}
+            if(!active){if(GetCapture()==hwnd)ReleaseCapture();return 0;}
+            if(windowMode){windowPressed=1;update_selection(hwnd,r);}
+            else{precision=0;log_event("DRAG_START");a=b=p;dragging=1;update_selection(hwnd,region());}
         }return 0;
     case WM_MOUSEMOVE:
-        if(active && dragging){b=cursor();update_selection(hwnd,region());}
-        else if(active && windowMode && !windowPressed)update_selection(hwnd,pick_window(cursor()));
-        return 0;
+        if(active && (dragging || (windowMode && !windowPressed))){
+            POINT p;if(!cursor(&p))return 0; /* keep the last valid position */
+            if(dragging){b=p;update_selection(hwnd,region());}
+            else update_selection(hwnd,pick_window(p));
+        }return 0;
     case WM_LBUTTONUP:
         if(active && windowPressed){log_event("WINDOW_CAPTURE");accept_region(drawn);}
         else if(active && dragging){
-            b=cursor();RECT r=region();
-            if((wp&4) && valid_rect(r)){dragging=0;precision=1;ReleaseCapture();log_event("PRECISION_MODE");update_selection(hwnd,r);}
+            if(!cursor(&b)){log_event("CURSOR_UNAVAILABLE");finish();show_toast(3,L"Mouse position unavailable | try again",1800);return 0;}
+            RECT r=region();
+            if((wp&4) && valid_rect(r)){dragging=0;precision=1;if(!ReleaseCapture()){log_event("RELEASE_CAPTURE_FAILED");finish();return 0;}log_event("PRECISION_MODE");update_selection(hwnd,r);}
             else accept_region(r);
         }return 0;
     case WM_SYSKEYDOWN:
-        if(wp==18 && active){if(!dragging && !precision && !windowPressed && !(lp&(1LL<<30))){windowMode=1;update_selection(hwnd,pick_window(cursor()));}return 0;}break;
+        if(wp==27 && active){finish();return 0;}
+        if(wp==18 && active){if(!dragging && !precision && !windowPressed && !(lp&(1LL<<30))){POINT p;if(cursor(&p)){windowMode=1;update_selection(hwnd,pick_window(p));}}return 0;}break;
     case WM_SYSKEYUP:
         if(wp==18 && active){if(windowMode && !windowPressed){windowMode=0;update_selection(hwnd,(RECT){0,0,0,0});}return 0;}break;
     case WM_KEYDOWN:
@@ -600,14 +649,14 @@ static void tray_try(void){
 }
 static void tray_restore(void){KillTimer(host,TIMER_TRAY);trayRetries=0;tray_try();}
 static void menu(void){
-    POINT p; GetCursorPos(&p); HMENU h=CreatePopupMenu();if(!h)return;
+    POINT p;if(!GetCursorPos(&p)){log_event("TRAY_CURSOR_UNAVAILABLE");return;} HMENU h=CreatePopupMenu();if(!h)return;
     AppendMenuW(h,0,ID_CAPTURE,L"Capture region (Ctrl+Alt+S)");
     AppendMenuW(h,cached?0:3,ID_RETRY,retryRegistered?L"Copy last screenshot (Ctrl+Alt+V)":L"Copy last screenshot");
     AppendMenuW(h,0x800,0,NULL); AppendMenuW(h,0,ID_EXIT,L"Exit");
     SetForegroundWindow(host);
     UINT cmd=TrackPopupMenu(h,0x100|2|0x80,p.x,p.y,0,host,NULL);
     DestroyMenu(h); PostMessageW(host,0,0,0);
-    if(cmd==ID_CAPTURE)queue_capture(); else if(cmd==ID_RETRY){if(active)finish();begin_copy();}else if(cmd==ID_EXIT)DestroyWindow(host);
+    if(cmd==ID_CAPTURE)queue_capture(); else if(cmd==ID_RETRY){cancel_capture_timer();if(active)finish();begin_copy();}else if(cmd==ID_EXIT)DestroyWindow(host);
 }
 static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     if(taskbarCreated && m==taskbarCreated){log_event("TASKBAR_CREATED");tray_restore();return 0;}
@@ -616,8 +665,11 @@ static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
         log_event("HOTKEY");cancel_capture_timer();
         if(active){log_event("HOTKEY_RECOVER_ACTIVE");finish();queue_capture();}
         else start();
-    }else if(wp==2){log_event("HOTKEY_RETRY");if(active)finish();begin_copy();}return 0;
+    }else if(wp==2){log_event("HOTKEY_RETRY");cancel_capture_timer();if(active)finish();begin_copy();}return 0;
     case WM_TRAY:if(lp==WM_RBUTTONUP || lp==WM_CONTEXTMENU)menu();else if(lp==WM_LBUTTONUP)queue_capture();return 0;
+    case WM_POWERBROADCAST:
+        if(wp==PBT_APMSUSPEND || wp==PBT_APMRESUMEAUTOMATIC){log_event(wp==PBT_APMSUSPEND?"POWER_SUSPEND":"POWER_RESUME");cancel_capture_timer();cancel_copy();if(active)finish();hide_toast();}
+        return 1;
     case WM_DISPLAYCHANGE:log_event("DISPLAY_CHANGE");cancel_capture_timer();if(active)finish();hide_toast();return 0;
     case WM_DPICHANGED:log_event("HOST_DPI_CHANGE");cancel_capture_timer();if(active && !placingOverlay)finish();hide_toast();return 0;
     case WM_TIMER:
@@ -631,18 +683,39 @@ static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     return DefWindowProcW(hwnd,m,wp,lp);
 }
 /* Explicit test mode overwrites the clipboard with synthetic pixels. */
-static int arg_selftest(void){
+static int arg_test_mode(void){
     const WCHAR *p=GetCommandLineW();int quoted=0;
     while(*p){if(*p==L'"')quoted=!quoted;else if(!quoted && (*p==L' '||*p==L'\t'))break;p++;}
     while(*p==L' '||*p==L'\t')p++;
-    const WCHAR *arg=L"--self-test";while(*arg && *p==*arg){p++;arg++;}
-    return !*arg && (!*p||*p==L' '||*p==L'\t');
+    const WCHAR *args[]={L"--self-test",L"--startup-test"};
+    for(int i=0;i<2;i++){
+        const WCHAR *q=p,*arg=args[i];while(*arg && *q==*arg){q++;arg++;}
+        if(!*arg && (!*q || *q==L' ' || *q==L'\t'))return i+1;
+    }
+    return 0;
+}
+static int run_startup_test(void){
+    log_event("STARTUP_TEST_BEGIN");
+    DWORD before=GetGuiResources(GetCurrentProcess(),0);
+    BITMAPINFO bi={{40,4,-4,1,32,0,0,0,0,0,0},{0}};
+    DWORD *pixels=NULL;HDC dc=CreateCompatibleDC(NULL);
+    HBITMAP bmp=dc?CreateDIBSection(dc,&bi,0,(void**)&pixels,NULL,0):NULL;
+    HGDIOBJ old=bmp?SelectObject(dc,bmp):NULL;
+    int ok=dc && bmp && pixels && old && old!=(HGDIOBJ)-1;
+    if(ok){ok=PatBlt(dc,0,0,4,4,0x00ff0062UL) && GdiFlush();
+        if(ok)for(int i=0;i<16;i++)if((pixels[i]&0xffffffUL)!=0xffffffUL)ok=0;
+    }
+    release_surface(dc,bmp,old);
+    DWORD after=GetGuiResources(GetCurrentProcess(),0);
+    log_error("STARTUP_GDI_BEFORE",before);log_error("STARTUP_GDI_AFTER",after);
+    ok=ok && before==after;
+    log_event(ok?"STARTUP_TEST_PASS":"STARTUP_TEST_FAIL");return ok?0:3;
 }
 static int run_selftest(void){
     selftest=1;log_event("SELFTEST_START");
     DWORD gdi0=GetGuiResources(GetCurrentProcess(),0),user0=GetGuiResources(GetCurrentProcess(),1);
-    int passed=0,both=0;
-    for(int i=0;i<1000;i++){
+    int passed=0,both=0;UPTR testDeadline=GetTickCount64()+120000;
+    for(int i=0;i<1000 && GetTickCount64()<testDeadline;i++){
         int w=1+i%64,h=1+(i/64)%64;SIZE_T bytes=40+(SIZE_T)w*h*4;
         HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,bytes);if(!mem)break;
         BITMAPINFOHEADER *hdr=(BITMAPINFOHEADER*)GlobalLock(mem);if(!hdr){GlobalFree(mem);break;}
@@ -653,20 +726,21 @@ static int run_selftest(void){
         if(result<1){log_event("SELFTEST_COPY_FAILED");break;}passed++;if(result==1)both++;
     }
     free_cache();log_error("SELFTEST_VERIFIED_DIB",passed);log_error("SELFTEST_VERIFIED_BOTH",both);
-    log_error("SELFTEST_GDI_BEFORE",gdi0);log_error("SELFTEST_GDI_AFTER",GetGuiResources(GetCurrentProcess(),0));
-    log_error("SELFTEST_USER_BEFORE",user0);log_error("SELFTEST_USER_AFTER",GetGuiResources(GetCurrentProcess(),1));
+    DWORD gdi1=GetGuiResources(GetCurrentProcess(),0),user1=GetGuiResources(GetCurrentProcess(),1);
+    log_error("SELFTEST_GDI_BEFORE",gdi0);log_error("SELFTEST_GDI_AFTER",gdi1);
+    log_error("SELFTEST_USER_BEFORE",user0);log_error("SELFTEST_USER_AFTER",user1);
     int captures=0;DWORD before=GetGuiResources(GetCurrentProcess(),0);
     for(int i=0;i<32;i++){if(!snapshot())break;free_images();captures++;}
     DWORD after=GetGuiResources(GetCurrentProcess(),0);
     log_error("SELFTEST_SNAPSHOTS",captures);log_error("SELFTEST_CAPTURE_GDI_BEFORE",before);log_error("SELFTEST_CAPTURE_GDI_AFTER",after);
-    int ok=passed==1000 && both==1000 && captures==32 && before==after;
+    int ok=passed==1000 && both==1000 && captures==32 && before==after && gdi0==gdi1 && user0==user1;
     log_event(ok?"SELFTEST_PASS":"SELFTEST_FAIL");return ok?0:3;
 }
 void entry(void){
     init_dpi();
     HINSTANCE dwm=LoadLibraryExW(L"dwmapi.dll",NULL,0x800); /* system32 only */
     if(dwm)dwmAttribute=(DwmAttributeFn)GetProcAddress(dwm,"DwmGetWindowAttribute");
-    int wantTest=arg_selftest();
+    int wantTest=arg_test_mode();
     HANDLE mutex=CreateMutexW(NULL,0,L"Local\\EmoClip.Singleton.1");
     if(!mutex || GetLastError()==183){if(mutex)CloseHandle(mutex);ExitProcess(wantTest?4:0);}
     init_log();
@@ -687,7 +761,7 @@ void entry(void){
     toast=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|0x08000000|0x20,L"EmoClip.Toast",title,WS_POPUP,0,0,0,0,NULL,NULL,inst,NULL);
     if(!host || !overlay || !toast){MessageBoxW(NULL,L"Unable to initialize the capture windows.",title,MB_ICONERROR);ExitProcess(1);}
     gdiBaseline=GetGuiResources(GetCurrentProcess(),0);userBaseline=GetGuiResources(GetCurrentProcess(),1);
-    if(wantTest){int code=run_selftest();CloseHandle(mutex);ExitProcess(code);}
+    if(wantTest){int code=wantTest==2?run_startup_test():run_selftest();CloseHandle(mutex);ExitProcess(code);}
     if(!RegisterHotKey(host,1,MOD_CTRL_ALT_NOREPEAT,'S')){log_event("HOTKEY_REGISTER_FAILED");MessageBoxW(NULL,L"Ctrl+Alt+S is already in use. Close the conflicting program and restart EmoClip.",title,MB_ICONERROR);ExitProcess(2);}
     log_event("HOTKEY_REGISTERED");
     retryRegistered=RegisterHotKey(host,2,MOD_CTRL_ALT_NOREPEAT,'V');

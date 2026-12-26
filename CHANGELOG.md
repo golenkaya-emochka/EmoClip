@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7.1 - Foundation Hardening
+- Validate mouse position, capture ownership, crop bounds and GDI flush.
+- Recover from invalid DIBV5 with a verified DIB-only clipboard write.
+- Guard delayed retries with clipboard owner and sequence; reject stale timer events.
+- Cancel pending capture/copy on suspend/resume notifications; keep RAM cache.
+- Add native non-destructive startup/GDI smoke test and Windows CI job.
+- Strengthen native stress-test limits and resource assertions.
+
 ## 0.1.7 - Engineering Update
 - Bounded tray recovery and stale timer guards.
 - Cancel capture on display/DPI changes; limit desktop surface allocation.

@@ -18,6 +18,8 @@ jobs:
         run: python3 EmoClip-src/test_precision_model.py
       - name: Engineering regression
         run: python3 EmoClip-src/test_engineering_model.py
+      - name: Reliability regression
+        run: python3 EmoClip-src/test_reliability_model.py
       - name: Build Win64 EXE
         run: bash EmoClip-src/build.sh
       - uses: actions/upload-artifact@v4
@@ -25,3 +27,21 @@ jobs:
           name: EmoClip-win64
           path: EmoClip.exe
           if-no-files-found: error
+  windows-smoke:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: EmoClip-win64
+      - name: Check native Windows startup and GDI
+        shell: pwsh
+        run: |
+          $version = (Get-Item .\EmoClip.exe).VersionInfo
+          if ($version.ProductName -ne 'EmoClip' -or -not $version.FileVersion) { throw 'Invalid version resource' }
+          $process = Start-Process .\EmoClip.exe -ArgumentList '--startup-test' -PassThru
+          if (-not $process.WaitForExit(30000)) { $process.Kill(); throw 'Startup test timed out' }
+          $log = Get-Content "$env:TEMP\EmoClip.log" -ErrorAction Stop
+          $log | Write-Output
+          if ($process.ExitCode -ne 0 -or -not ($log -match 'STARTUP_TEST_PASS$')) { throw "Startup test failed: $($process.ExitCode)" }

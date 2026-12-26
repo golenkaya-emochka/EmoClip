@@ -1,4 +1,4 @@
-EmoClip v0.1.7 - Engineering Update (Windows 10/11 x64)
+EmoClip v0.1.7.1 - Foundation Hardening (Windows 10/11 x64)
 
 Close the previous instance using its tray menu, then run EmoClip.exe.
 Ctrl+Alt+S: capture region; drag with LMB; release to copy.
@@ -18,11 +18,12 @@ other applications may retain copies independently of EmoClip.
 Copy: immediate readback and byte-for-byte verification of CF_DIB and, when
 available, CF_DIBV5 while the clipboard is locked. The pink Copied toast means
 CF_DIB was verified; Verified (DIB) indicates the optional V5 format did not
-verify. This does not guarantee a later paste or prevent other applications
+verify or was not available; an invalid advertised V5 is removed by a verified DIB-only rewrite. This does not guarantee a later paste or prevent other applications
 from changing the clipboard. An empty selection never reports success.
 Busy clipboard: retry every 50 ms for up to 2 s, without Sleep in the UI loop.
-If the clipboard sequence changes during retries, stop rather than overwrite
-newer content. A new capture cancels the previous automatic retry. A failed
+If the clipboard sequence or owner changes during retries, stop rather than
+overwrite newer content. A zero sequence also stops automatic retry. Delayed
+rendering can defer sequence changes, so this is a best-effort guard. A new capture cancels the previous automatic retry. A failed
 copy retains the cached selection; Ctrl+Alt+V explicitly retries it. The cache
 is capped at 256 MiB; transient transfer buffers and desktop bitmaps are extra.
 Notifications are native non-activating Win32 windows, not Windows toasts.
@@ -41,6 +42,7 @@ Optional native stress test: close EmoClip, then from PowerShell in its director
 WARNING: overwrites current clipboard 1000 times with synthetic test images.
 Exit code 0 = both formats verified 1000 times and 32 snapshots with matching GDI counts; 3 = failure; 4 = instance busy.
 Reports GDI/USER counts and 32 actual desktop snapshots with GDI cleanup.
+Clipboard loop has a 120-second budget, checked between iterations.
 Does not test overlay rendering or native retry timer timing.
 
 Manual busy clipboard test: in a separate PowerShell, run the following and
@@ -65,3 +67,13 @@ to 384 MiB combined, independent of the existing 256 MiB cache cap. GDI cleanup
 and counts, cache bytes and QPC timings (microseconds) are logged per operation,
 not per mouse movement. Counts above baseline are diagnostic, not proof of leaks.
 No actual presentation latency measurement or HDR improvement.
+
+Foundation hardening: validate mouse and GDI results, refuse invalid crop bounds,
+recover bad V5 formats, protect retry timing, cancel pending operations on power
+notifications. Last selection in RAM is retained. No rendering changes.
+Native non-destructive smoke test (does not capture the desktop or touch clipboard):
+  Start-Process .\EmoClip.exe -ArgumentList '--startup-test' -Wait -PassThru
+Exit 0 = hidden window initialization and synthetic GDI DIB drawing succeed;
+3 = failure; 4 = another instance running. Run with EmoClip closed.
+CI runs this test on a hosted Windows runner; it is not interactive UI validation.
+Linux reliability model: python3 test_reliability_model.py.

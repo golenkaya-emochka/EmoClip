@@ -2,7 +2,7 @@
 
 Lightweight native Win32 screen capture utility for Windows 10/11 x64. No bloat, just clipping.
 
-## Controls (v0.1.7)
+## Controls (v0.1.7.1)
 
 - **Ctrl+Alt+S**: select a screen region; release the mouse button to copy.
 - **Shift + release**: hold the selection for precision adjustment. Arrows adjust the end point; Shift+arrows adjust the start point; Ctrl increases the step to 10 px. Enter confirms.
@@ -21,13 +21,15 @@ bash EmoClip-src/build.sh
 python3 EmoClip-src/test_clipboard_model.py
 python3 EmoClip-src/test_precision_model.py
 python3 EmoClip-src/test_engineering_model.py
+python3 EmoClip-src/test_reliability_model.py
 ```
 
-The build produces `EmoClip.exe` in the repository root. See [the full documentation](EmoClip-src/README.txt) for diagnostics, limitations and the native Windows clipboard stress test. The tests exercise production functions against a host-side model; native Windows integration still needs validation.
+The build produces `EmoClip.exe` in the repository root. See [the full documentation](EmoClip-src/README.txt) for diagnostics, limitations and the native Windows clipboard stress test. The tests exercise production functions against a host-side model; native Windows smoke tests run in CI with `--startup-test`. Full interactive capture, hotkeys and clipboard behavior still require a real desktop session.
 
 ## Roadmap
 
 - 0.1.7: engineering hardening (tray, display changes, resources, timings)
+- 0.1.7.1: failure paths, stale timers, power transitions, clipboard format fallback, native startup CI
 - Next: clipboard formats and privacy controls
 - 0.1.8: portable settings and hotkeys
 - 0.2.0: stability and compatibility validation
