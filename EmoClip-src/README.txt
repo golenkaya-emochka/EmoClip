@@ -1,4 +1,4 @@
-EmoClip v0.1.7.2 - Lifecycle and Soak Validation (Windows 10/11 x64)
+EmoClip v0.1.7.3 - Self-Healing Update (Windows 10/11 x64)
 
 Close the previous instance using its tray menu, then run EmoClip.exe.
 Ctrl+Alt+S: capture region; drag with LMB; release to copy.
@@ -95,3 +95,19 @@ Reports private commit and working set in KiB. Does not read the desktop or
 modify the clipboard. Exit codes: 0 pass, 3 failure, 4 another instance.
 This is a short native stress test, not proof of days-long leak-free use.
 Host lifecycle test: python3 test_lifecycle_model.py.
+
+Self-healing: a failed snapshot can be retried once immediately, before the
+overlay is shown, only on a transient API failure after successful cleanup
+and unchanged desktop topology. A failed cleanup or display-size rejection
+is not retried. Missing hotkeys are retried at 1-second intervals, at most 10
+attempts per cycle including the initial attempt; tray menu, TaskbarCreated
+and resume restart a bounded cycle only if a hotkey is missing. No successful
+hotkey is re-registered. Clipboard allocation errors before publication get
+up to three total attempts, guarded by clipboard sequence/owner on retries.
+A failed initial DIB publication gets one retry while the clipboard remains
+open. A failed DIB or V5 verification triggers one DIB-only repair in the
+same transaction. No asynchronous retry after a failed clipboard close or
+failed verification/SetClipboardData following mutation. RAM cache retained.
+Host fault-injection test: python3 test_self_healing_model.py. Models do not
+prove that all Windows API failures are recoverable; no process restart or
+recovery of screenshots after process exit.

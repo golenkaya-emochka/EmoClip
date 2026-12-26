@@ -2,7 +2,7 @@
 
 Lightweight native Win32 screen capture utility for Windows 10/11 x64. No bloat, just clipping.
 
-## Controls (v0.1.7.2)
+## Controls (v0.1.7.3)
 
 - **Ctrl+Alt+S**: select a screen region; release the mouse button to copy.
 - **Shift + release**: hold the selection for precision adjustment. Arrows adjust the end point; Shift+arrows adjust the start point; Ctrl increases the step to 10 px. Enter confirms.
@@ -10,7 +10,7 @@ Lightweight native Win32 screen capture utility for Windows 10/11 x64. No bloat,
 - **Ctrl+Alt+V**: copy the last screenshot again from RAM.
 - **Esc / right-click**: cancel.
 
-EmoClip verifies clipboard writes, retries a busy clipboard without blocking the UI, retains the latest capture in RAM, and shows its own non-activating status notifications. No .NET, UWP, service, network or installation dependency. GDI capture of protected content, exclusive fullscreen and HDR may be limited. Window capture uses visible desktop pixels, not hidden window contents.
+If a hotkey is occupied, tray capture remains available and missing hotkeys are retried up to ten times. Opening the tray menu, Explorer restart or system resume starts a new bounded recovery cycle. EmoClip verifies clipboard writes, retries a busy clipboard without blocking the UI, retains the latest capture in RAM, and shows its own non-activating status notifications. No .NET, UWP, service, network or installation dependency. GDI capture of protected content, exclusive fullscreen and HDR may be limited. Window capture uses visible desktop pixels, not hidden window contents.
 
 ## Build and tests
 
@@ -23,6 +23,7 @@ python3 EmoClip-src/test_precision_model.py
 python3 EmoClip-src/test_engineering_model.py
 python3 EmoClip-src/test_reliability_model.py
 python3 EmoClip-src/test_lifecycle_model.py
+python3 EmoClip-src/test_self_healing_model.py
 ```
 
 The build produces `EmoClip.exe` in the repository root. See [the full documentation](EmoClip-src/README.txt) for diagnostics, limitations and the native Windows clipboard stress test. The tests exercise production functions against a host-side model; native Windows smoke tests run in CI with `--startup-test`. CI also runs `--soak-test` (2,000 synthetic GDI and memory churn cycles; no desktop or clipboard access). Full interactive capture, hotkeys and clipboard behavior still require a real desktop session.
@@ -32,6 +33,7 @@ The build produces `EmoClip.exe` in the repository root. See [the full documenta
 - 0.1.7: engineering hardening (tray, display changes, resources, timings)
 - 0.1.7.1: failure paths, stale timers, power transitions, clipboard format fallback, native startup CI
 - 0.1.7.2: deferred close, reentry guards, bounded diagnostics, native memory/GDI churn CI
+- 0.1.7.3: bounded self-healing and fault injection
 - Next: clipboard formats and privacy controls
 - 0.1.8: portable settings and hotkeys
 - 0.2.0: stability and compatibility validation

@@ -3,9 +3,9 @@
 from pathlib import Path
 import subprocess, tempfile, os
 s=Path(__file__).with_name('EmoClip.c').read_text()
-cleanup=s[s.index('static void release_surface('):s.index('static void free_images(')]
+cleanup=s[s.index('static int release_surface('):s.index('static int free_images(')]
 geometry=s[s.index('static int desktop_size_ok('):s.index('static int snapshot(')]
-tray_code=s[s.index('static void tray_try('):s.index('/* Destroy the host only')]
+tray_code=s[s.index('static void tray_try('):s.index('/* Register only missing hotkeys')]
 prefix=r'''
 #include <assert.h>
 #include <stddef.h>

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7.3 - Self-Healing Update
+- Recover once from a transient snapshot API failure after successful cleanup; no retry on invalid geometry, topology changes, or failed cleanup.
+- Recover missing hotkeys with bounded retries and tray fallback; no idle polling.
+- Retry pre-write allocation failures and repair failed/invalid DIB publication within the same open clipboard transaction.
+- Fault-injection regression (1,200 snapshot fault scenarios plus hotkey and clipboard failures).
+
 ## 0.1.7.2 - Lifecycle and Soak Validation
 - Defer destruction until outer message dispatch returns; guard input reentry and tray menu nesting.
 - Bound the diagnostic log to 1 MiB, reset with an explicit marker.

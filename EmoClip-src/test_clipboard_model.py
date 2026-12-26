@@ -22,7 +22,7 @@ typedef struct mem {size_t size; int owned,locked; unsigned char data[];} *HGLOB
 #define GMEM_MOVEABLE 2
 #define MAX_IMAGE_BYTES (256ULL*1024*1024)
 static HGLOBAL cached,clip[18];static SIZE_T cachedBytes;static int cachedW,cachedH,attempts,vw=4,vh=3;static DWORD *origPixels;static void *host;
-static DWORD initialSequence,seq;static void *initialOwner,*owner;static int opened,busy,fail_empty,fail_set,corrupt,fail_alloc,fail_close,live,fail_flush;
+static DWORD initialSequence,seq;static void *initialOwner,*owner;static int opened,busy,fail_empty,fail_set,corrupt,fail_alloc,fail_close,live,fail_flush,fail_set_once,corrupt_once;
 static void log_event(const char *s){(void)s;}static DWORD GetLastError(void){return 5;}static int GdiFlush(void){return !fail_flush;}
 static HGLOBAL GlobalAlloc(UINT f,SIZE_T n){assert(f==2);if(fail_alloc && --fail_alloc==0)return NULL;HGLOBAL h=calloc(1,sizeof(*h)+n);assert(h);h->size=n;live++;return h;}
 static void *GlobalLock(HGLOBAL h){assert(h);h->locked++;return h->data;}
@@ -33,7 +33,7 @@ static int OpenClipboard(void *h){(void)h;assert(!opened);if(busy)return 0;opene
 static DWORD GetClipboardSequenceNumber(void){return seq;}
 static void *GetClipboardOwner(void){return owner;}
 static int EmptyClipboard(void){assert(opened);if(fail_empty)return 0;for(int i=0;i<18;i++)if(clip[i]){clip[i]->owned=0;GlobalFree(clip[i]);clip[i]=NULL;}seq++;return 1;}
-static HGLOBAL SetClipboardData(UINT fmt,HGLOBAL h){assert(opened && h && !h->owned && !h->locked && !clip[fmt]);if(fail_set==(int)fmt)return NULL;clip[fmt]=h;h->owned=1;seq++;if(corrupt==(int)fmt)h->data[h->size-1]^=1;return h;}
+static HGLOBAL SetClipboardData(UINT fmt,HGLOBAL h){assert(opened && h && !h->owned && !h->locked && !clip[fmt]);if(fail_set==(int)fmt)return NULL;if(fail_set_once==(int)fmt){fail_set_once=0;return NULL;}clip[fmt]=h;h->owned=1;seq++;if(corrupt==(int)fmt || corrupt_once==(int)fmt){h->data[h->size-1]^=1;corrupt_once=0;}return h;}
 static HGLOBAL GetClipboardData(UINT fmt){assert(opened);return clip[fmt];}
 static int CloseClipboard(void){assert(opened);opened=0;return !fail_close;}
 '''
@@ -55,9 +55,11 @@ int main(void){
  fail_empty=1;assert(write_clipboard(0)==0 && live==3);fail_empty=0;
  fail_alloc=1;assert(write_clipboard(0)==-2 && live==3);fail_alloc=2;assert(write_clipboard(0)==2 && live==2);
  fail_set=CF_DIBV5;assert(write_clipboard(0)==2 && live==2);fail_set=CF_DIB;assert(write_clipboard(0)==-1 && live==1);fail_set=0;
- corrupt=CF_DIB;assert(write_clipboard(0)==-1 && live==3);corrupt=CF_DIBV5;assert(write_clipboard(0)==2 && live==2 && !clip[CF_DIBV5]);
+ fail_set_once=CF_DIB;assert(write_clipboard(0)==1 && live==3);
+ corrupt_once=CF_DIB;assert(write_clipboard(0)==2 && live==2 && !clip[CF_DIBV5]);
+ corrupt=CF_DIB;assert(write_clipboard(0)==-1 && live==2);corrupt=CF_DIBV5;assert(write_clipboard(0)==2 && live==2 && !clip[CF_DIBV5]);
  fail_alloc=3;assert(write_clipboard(0)==-1 && live==3);corrupt=0;
- fail_close=1;assert(write_clipboard(0)==-1 && live==3);fail_close=0;
+ fail_close=1;assert(write_clipboard(0)==-1 && live==3);fail_alloc=1;assert(write_clipboard(0)==-1 && live==3);fail_close=0;
  assert(write_clipboard(0)==1 && cached==saved && live==3);assert(OpenClipboard(host));assert(EmptyClipboard());assert(CloseClipboard());free_cache();assert(live==0);
  puts("PASS: 1000 verified writes, busy/retry/changed, allocation/set/verify/close failure, empty/out-of-bounds crop, failed GDI flush, corrupt V5 fallback, owner/sequence guard, ownership/leaks (mock)");
 }

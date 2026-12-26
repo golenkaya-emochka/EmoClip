@@ -52,6 +52,8 @@ _Static_assert(sizeof(WNDCLASSEXW)==80 && sizeof(PAINTSTRUCT)==72 && sizeof(MSG)
 #define TIMER_COPY 2
 #define TIMER_TOAST 3
 #define TIMER_TRAY 4
+#define TIMER_HOTKEY 5
+#define MAX_HOTKEY_ATTEMPTS 10
 #define MAX_TRAY_RETRIES 20
 #define MAX_LOG_BYTES (1024LL*1024)
 #define MAX_DESKTOP_BYTES (384ULL*1024*1024)
@@ -196,6 +198,8 @@ static NOTIFYICONDATAW tray;
 static UINT taskbarCreated;
 static int trayRetries, captureQueued, placingOverlay, shuttingDown;
 static int closeRequested, menuActive, starting, finishing;
+static int captureRegistered,hotkeyAttempts,snapshotRetryable;
+static UPTR hotkeyDue;
 static UPTR captureDue, toastDue;
 static long long qpcFrequency;
 static DWORD gdiBaseline,userBaseline;
@@ -227,7 +231,7 @@ static void init_log(void){
     const WCHAR *name=L"EmoClip.log";while(*name)logpath[n++]=*name++;logpath[n]=0;
     HANDLE f=CreateFileW(logpath,0x40000000UL,3,NULL,2,0x80,NULL);
     if(f!=(HANDLE)-1)CloseHandle(f);
-    log_event("START v0.1.7.2");
+    log_event("START v0.1.7.3");
 }
 static void log_error(const char*,DWORD);
 static long long perf_now(void){long long t=0;return qpcFrequency>0 && QueryPerformanceCounter(&t)?t:0;}
@@ -250,20 +254,23 @@ static void audit_resources(void){
     if(g>gdiBaseline)log_event("GDI_ABOVE_BASELINE");
     if(u>userBaseline)log_event("USER_ABOVE_BASELINE");
 }
-static void release_surface(HDC dc,HBITMAP bmp,HGDIOBJ old){
+static int release_surface(HDC dc,HBITMAP bmp,HGDIOBJ old){
+    int ok=1;
     /* Delete the memory DC first, so even a failed restore cannot leave the
        owned bitmap selected into this DC. Never delete the borrowed old object. */
     if(dc && old && old!=(HGDIOBJ)-1){HGDIOBJ result=SelectObject(dc,old);if(!result || result==(HGDIOBJ)-1)log_event("GDI_RESTORE_FAILED");}
-    if(dc && !DeleteDC(dc))log_event("GDI_DELETE_DC_FAILED");
-    if(bmp && !DeleteObject(bmp))log_event("GDI_DELETE_BITMAP_FAILED");
+    if(dc && !DeleteDC(dc)){ok=0;log_event("GDI_DELETE_DC_FAILED");}
+    if(bmp && !DeleteObject(bmp)){ok=0;log_event("GDI_DELETE_BITMAP_FAILED");}
+    return ok;
 }
-static void free_images(void){
+static int free_images(void){
     GdiFlush();
-    release_surface(frameDC,frameBmp,frameOld);
-    release_surface(origDC,origBmp,origOld);
-    release_surface(dimDC,dimBmp,dimOld);
+    int ok=release_surface(frameDC,frameBmp,frameOld);
+    ok=release_surface(origDC,origBmp,origOld) && ok;
+    ok=release_surface(dimDC,dimBmp,dimOld) && ok;
     frameDC=origDC=dimDC=NULL;frameBmp=origBmp=dimBmp=NULL;
     frameOld=origOld=dimOld=NULL;framePixels=origPixels=dimPixels=NULL;
+    return ok;
 }
 static void finish(void){
     if(finishing)return;finishing=1;
@@ -395,30 +402,31 @@ static int write_clipboard(int guard){
     dib=make_copy(src,0);if(!dib){log_error("DIB_ALLOC_FAILED",GetLastError());result=-2;goto done;}
     v5=make_copy(src,1);if(!v5)log_event("V5_ALLOC_FAILED");
     if(!EmptyClipboard()){log_error("EMPTY_CLIPBOARD_FAILED",GetLastError());goto done;}
-    if(!SetClipboardData(CF_DIB,dib)){log_error("SET_DIB_FAILED",GetLastError());result=-1;goto done;}
+    if(!SetClipboardData(CF_DIB,dib)){
+        log_error("SET_DIB_FAILED",GetLastError());
+        /* The clipboard is still open; a failed SetClipboardData has not
+           transferred ownership. One retry cannot overwrite a newer copy. */
+        if(!SetClipboardData(CF_DIB,dib)){log_event("SET_DIB_RECOVERY_FAILED");result=-1;goto done;}
+        log_event("SET_DIB_RECOVERED");
+    }
     dib=NULL; /* ownership transferred */
     int v5set=0;
     if(v5){if(SetClipboardData(CF_DIBV5,v5)){v5=NULL;v5set=1;}else log_error("SET_V5_FAILED",GetLastError());}
-    if(!verify_format(CF_DIB,src)){log_event("VERIFY_DIB_FAILED");result=-1;goto done;}
-    result=2;
-    if(v5set){
-        if(verify_format(CF_DIBV5,src))result=1;
-        else{
-            /* An advertised but invalid V5 can be preferred by a paste target.
-               Remove it and publish a fresh, verified DIB while still owning
-               the open clipboard. Allocate before clearing the existing data. */
-            log_event("VERIFY_V5_FAILED");result=-1;
-            dib=make_copy(src,0);
-            if(!dib){log_event("V5_FALLBACK_ALLOC_FAILED");goto done;}
-            if(!EmptyClipboard()){log_error("V5_FALLBACK_EMPTY_FAILED",GetLastError());goto done;}
-            if(!SetClipboardData(CF_DIB,dib)){log_error("V5_FALLBACK_SET_FAILED",GetLastError());goto done;}
-            dib=NULL;
-            if(verify_format(CF_DIB,src)){result=2;log_event("V5_FALLBACK_VERIFIED_DIB");}
-            else log_event("V5_FALLBACK_VERIFY_FAILED");
-        }
-    }
+    if(!verify_format(CF_DIB,src))log_event("VERIFY_DIB_FAILED");
+    else if(!v5set){result=2;goto done;}
+    else if(verify_format(CF_DIBV5,src)){result=1;goto done;}
+    else log_event("VERIFY_V5_FAILED");
+    /* A bad advertised format may be preferred by the paste target. Republish
+       only a fresh DIB, once, in this same open clipboard transaction. */
+    result=-1;dib=make_copy(src,0);
+    if(!dib){log_event("DIB_FALLBACK_ALLOC_FAILED");goto done;}
+    if(!EmptyClipboard()){log_error("DIB_FALLBACK_EMPTY_FAILED",GetLastError());goto done;}
+    if(!SetClipboardData(CF_DIB,dib)){log_error("DIB_FALLBACK_SET_FAILED",GetLastError());goto done;}
+    dib=NULL;
+    if(verify_format(CF_DIB,src)){result=2;log_event("DIB_FALLBACK_VERIFIED");}
+    else log_event("DIB_FALLBACK_VERIFY_FAILED");
  done:
-    if(!CloseClipboard()){log_error("CLOSE_CLIPBOARD_FAILED",GetLastError());if(result>0)result=-1;}
+    if(!CloseClipboard()){log_error("CLOSE_CLIPBOARD_FAILED",GetLastError());result=-1;}
     if(dib)GlobalFree(dib);if(v5)GlobalFree(v5);GlobalUnlock(cached);return result;
 }
 static void append_w(WCHAR *dst,int *n,const WCHAR *s){while(*s && *n<98)dst[(*n)++]=*s++;dst[*n]=0;}
@@ -449,9 +457,10 @@ static void copy_attempt(void){
     if(!pending)return; /* cancelled while a synchronous clipboard API ran */
     perf_log("CLIPBOARD_ATTEMPT_US",t);
     if(result>0){stop_copy();log_event(result==1?"COPY_VERIFIED_DIB_V5":"COPY_VERIFIED_DIB");show_toast(1,result==1?L"Verified":L"Verified (DIB)",1000);return;}
-    if(result==0 && GetTickCount64()<deadline){
+    if((result==0 || (result==-2 && attempts<3)) && GetTickCount64()<deadline){
+        if(result==-2)log_event("COPY_ALLOC_RETRY");
         copyDue=GetTickCount64()+50;
-        if(attempts==1){show_toast(2,L"Clipboard busy | trying again",2000);if(!SetTimer(host,TIMER_COPY,50,NULL)){stop_copy();log_event("COPY_TIMER_FAILED");show_toast(3,L"Saved in RAM | retry from tray",2200);}}
+        if(attempts==1){show_toast(2,result==-2?L"Allocation failed | trying again":L"Clipboard busy | trying again",2000);if(!SetTimer(host,TIMER_COPY,50,NULL)){stop_copy();log_event("COPY_TIMER_FAILED");show_toast(3,L"Saved in RAM | retry from tray",2200);}}
         return;
     }
     stop_copy();log_event(result==-3?"CLIPBOARD_CHANGED_CACHE_RETAINED":"COPY_FAILED_CACHE_RETAINED");
@@ -479,10 +488,11 @@ static LRESULT toast_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
 static int desktop_size_ok(int w,int h){return w>0 && h>0 && (SIZE_T)w*h<=MAX_DESKTOP_BYTES/12;}
 static int desktop_unchanged(void){return vx==GetSystemMetrics(76) && vy==GetSystemMetrics(77) && vw==GetSystemMetrics(78) && vh==GetSystemMetrics(79);}
 static int snapshot(void){
+    snapshotRetryable=0;
     vx=GetSystemMetrics(76); vy=GetSystemMetrics(77); vw=GetSystemMetrics(78); vh=GetSystemMetrics(79);
     if(!desktop_size_ok(vw,vh)){log_event("DESKTOP_SIZE_LIMIT");return 0;}
     log_error("DESKTOP_BUFFER_BYTES",(DWORD)((SIZE_T)vw*vh*12));
-    HDC screen=GetDC(NULL); if(!screen)return 0;
+    HDC screen=GetDC(NULL); if(!screen){snapshotRetryable=1;log_event("SNAPSHOT_DC_FAILED");return 0;}
     BITMAPINFO bi={{sizeof(BITMAPINFOHEADER),vw,-vh,1,32,0,0,0,0,0,0},{0}};
     origDC=CreateCompatibleDC(screen); dimDC=CreateCompatibleDC(screen); frameDC=CreateCompatibleDC(screen);
     origBmp=CreateDIBSection(screen,&bi,0,(void**)&origPixels,NULL,0);
@@ -494,15 +504,25 @@ static int snapshot(void){
         if(origOld && dimOld && frameOld && origOld!=(HGDIOBJ)-1 && dimOld!=(HGDIOBJ)-1 && frameOld!=(HGDIOBJ)-1){
             ok=BitBlt(origDC,0,0,vw,vh,screen,vx,vy,SRCCOPY|CAPTUREBLT);
             if(!ok) ok=BitBlt(origDC,0,0,vw,vh,screen,vx,vy,SRCCOPY);
-        }
-    }
+            if(!ok)log_event("SNAPSHOT_BITBLT_FAILED");
+        }else log_event("SNAPSHOT_SELECT_FAILED");
+    }else log_event("SNAPSHOT_SURFACE_FAILED");
     if(!GdiFlush()){ok=0;log_event("SNAPSHOT_GDI_FLUSH_FAILED");}
-    if(!ReleaseDC(NULL,screen))log_event("SCREEN_DC_RELEASE_FAILED");
-    if(!ok || !desktop_unchanged()){free_images();return 0;}
+    if(!ReleaseDC(NULL,screen)){log_event("SCREEN_DC_RELEASE_FAILED");free_images();return 0;}
+    if(!desktop_unchanged()){free_images();log_event("SNAPSHOT_TOPOLOGY_CHANGED");return 0;}
+    if(!ok){snapshotRetryable=free_images();if(!snapshotRetryable)log_event("SNAPSHOT_RECOVERY_UNSAFE_CLEANUP");return 0;}
     SIZE_T n=(SIZE_T)vw*vh;
     for(SIZE_T i=0;i<n;i++) framePixels[i]=dimPixels[i]=(origPixels[i]&0x00fefefeUL)>>1;
     drawn=(RECT){0,0,0,0};labelRect=drawn;
     return 1;
+}
+/* Only repeat a fully cleaned transient failure, once, before showing UI.
+   Never re-capture after a topology change, budget rejection, or cancellation. */
+static int snapshot_recover(void){
+    if(snapshot())return 1;
+    if(!snapshotRetryable || closeRequested || shuttingDown || !desktop_unchanged())return 0;
+    log_event("SNAPSHOT_RECOVERY_ATTEMPT");
+    int ok=snapshot();log_event(ok?"SNAPSHOT_RECOVERED":"SNAPSHOT_RECOVERY_FAILED");return ok;
 }
 static void start_impl(void){
     if(copyInProgress || shuttingDown || closeRequested || finishing || menuActive)return;
@@ -511,9 +531,10 @@ static void start_impl(void){
     log_event("CAPTURE_START");
     previous=GetForegroundWindow();
     long long t=perf_now();
-    if(!snapshot()){perf_log("SNAPSHOT_US",t);log_event("SNAPSHOT_FAILED");previous=NULL;audit_resources();show_toast(3,L"Desktop capture failed | see log",2500);return;}
+    if(!snapshot_recover()){perf_log("SNAPSHOT_US",t);log_event("SNAPSHOT_FAILED");previous=NULL;audit_resources();show_toast(3,L"Desktop capture failed | see log",2500);return;}
     perf_log("SNAPSHOT_US",t);
     log_event("SNAPSHOT_OK");
+    if(closeRequested || shuttingDown){free_images();previous=NULL;return;}
     windowCount=0;EnumWindows(collect_window,0);
     active=1; dragging=0; precision=0;windowMode=0;windowPressed=0;
     placingOverlay=1;BOOL shown=SetWindowPos(overlay,(HWND)-1,vx,vy,vw,vh,SWP_SHOWWINDOW);placingOverlay=0;
@@ -675,6 +696,20 @@ static void tray_try(void){
     }else if(trayRetries==1)log_event("TRAY_RETRY");
 }
 static void tray_restore(void){KillTimer(host,TIMER_TRAY);trayRetries=0;tray_try();}
+/* Register only missing hotkeys. A conflict never disables tray capture.
+   Retry for a bounded interval, then wait for a new explicit recovery trigger. */
+static void hotkey_stop(void){hotkeyDue=0;KillTimer(host,TIMER_HOTKEY);}
+static void hotkey_try(void){
+    if(shuttingDown || closeRequested){hotkey_stop();return;}
+    if(!captureRegistered){captureRegistered=RegisterHotKey(host,1,MOD_CTRL_ALT_NOREPEAT,'S');if(captureRegistered)log_event("HOTKEY_REGISTERED");}
+    if(!retryRegistered){retryRegistered=RegisterHotKey(host,2,MOD_CTRL_ALT_NOREPEAT,'V');if(retryRegistered)log_event("RETRY_HOTKEY_REGISTERED");}
+    if(captureRegistered && retryRegistered){hotkey_stop();return;}
+    if(++hotkeyAttempts>=MAX_HOTKEY_ATTEMPTS){hotkey_stop();log_event("HOTKEY_RECOVERY_EXHAUSTED");return;}
+    hotkeyDue=GetTickCount64()+1000;
+    if(!SetTimer(host,TIMER_HOTKEY,1000,NULL)){hotkey_stop();log_event("HOTKEY_TIMER_FAILED");}
+}
+static void hotkey_refresh(void){hotkey_stop();hotkeyAttempts=0;hotkey_try();}
+static void hotkey_tick(void){if(hotkeyDue && GetTickCount64()>=hotkeyDue)hotkey_try();}
 /* Destroy the host only from the outer message loop, never from a sent
    message received during clipboard ownership transfer or a modal menu. */
 static void request_close(void){
@@ -685,8 +720,9 @@ static void request_close(void){
 static int input_blocked(void){return closeRequested || shuttingDown || menuActive || copyInProgress || starting || finishing;}
 static void menu(void){
     if(input_blocked())return;
+    if(!captureRegistered || !retryRegistered)hotkey_refresh();
     POINT p;if(!GetCursorPos(&p)){log_event("TRAY_CURSOR_UNAVAILABLE");return;} HMENU h=CreatePopupMenu();if(!h)return;
-    AppendMenuW(h,0,ID_CAPTURE,L"Capture region (Ctrl+Alt+S)");
+    AppendMenuW(h,0,ID_CAPTURE,captureRegistered?L"Capture region (Ctrl+Alt+S)":L"Capture region (hotkey unavailable)");
     AppendMenuW(h,cached?0:3,ID_RETRY,retryRegistered?L"Copy last screenshot (Ctrl+Alt+V)":L"Copy last screenshot");
     AppendMenuW(h,0x800,0,NULL); AppendMenuW(h,0,ID_EXIT,L"Exit");
     menuActive=1;SetForegroundWindow(host);
@@ -698,7 +734,7 @@ static void menu(void){
 static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     if(m==WM_CLOSE){request_close();return 0;}
     if(closeRequested && m!=WM_DESTROY)return DefWindowProcW(hwnd,m,wp,lp);
-    if(taskbarCreated && m==taskbarCreated){log_event("TASKBAR_CREATED");tray_restore();return 0;}
+    if(taskbarCreated && m==taskbarCreated){log_event("TASKBAR_CREATED");tray_restore();if(!captureRegistered || !retryRegistered)hotkey_refresh();return 0;}
     switch(m){
     case WM_HOTKEY:if(input_blocked())return 0;if(wp==1){
         log_event("HOTKEY");cancel_capture_timer();
@@ -707,7 +743,7 @@ static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     }else if(wp==2){log_event("HOTKEY_RETRY");cancel_capture_timer();if(active)finish();begin_copy();}return 0;
     case WM_TRAY:if(input_blocked())return 0;if(lp==WM_RBUTTONUP || lp==WM_CONTEXTMENU)menu();else if(lp==WM_LBUTTONUP)queue_capture();return 0;
     case WM_POWERBROADCAST:
-        if(wp==PBT_APMSUSPEND || wp==PBT_APMRESUMEAUTOMATIC){log_event(wp==PBT_APMSUSPEND?"POWER_SUSPEND":"POWER_RESUME");cancel_capture_timer();cancel_copy();if(active)finish();hide_toast();}
+        if(wp==PBT_APMSUSPEND || wp==PBT_APMRESUMEAUTOMATIC){log_event(wp==PBT_APMSUSPEND?"POWER_SUSPEND":"POWER_RESUME");cancel_capture_timer();cancel_copy();if(active)finish();hide_toast();hotkey_stop();if(wp==PBT_APMRESUMEAUTOMATIC && (!captureRegistered || !retryRegistered))hotkey_refresh();}
         return 1;
     case WM_DISPLAYCHANGE:log_event("DISPLAY_CHANGE");cancel_capture_timer();if(active)finish();hide_toast();return 0;
     case WM_DPICHANGED:log_event("HOST_DPI_CHANGE");cancel_capture_timer();if(active && !placingOverlay)finish();hide_toast();return 0;
@@ -717,8 +753,9 @@ static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
         else if(wp==TIMER_COPY)copy_attempt();
         else if(wp==TIMER_TOAST && toastDue && GetTickCount64()>=toastDue)hide_toast();
         else if(wp==TIMER_TRAY && trayRetries)tray_try();
+        else if(wp==TIMER_HOTKEY)hotkey_tick();
         return 0;
-    case WM_DESTROY:shuttingDown=1;log_event("EXIT");cancel_capture_timer();KillTimer(hwnd,TIMER_TRAY);if(active)finish();else free_images();cancel_copy();hide_toast();free_cache();audit_resources(); UnregisterHotKey(hwnd,1);UnregisterHotKey(hwnd,2);if(toast)DestroyWindow(toast); Shell_NotifyIconW(2,&tray); if(overlay)DestroyWindow(overlay);PostQuitMessage(0);return 0;
+    case WM_DESTROY:shuttingDown=1;log_event("EXIT");cancel_capture_timer();KillTimer(hwnd,TIMER_TRAY);hotkey_stop();if(active)finish();else free_images();cancel_copy();hide_toast();free_cache();audit_resources(); if(captureRegistered)UnregisterHotKey(hwnd,1);if(retryRegistered)UnregisterHotKey(hwnd,2);if(toast)DestroyWindow(toast); Shell_NotifyIconW(2,&tray); if(overlay)DestroyWindow(overlay);PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(hwnd,m,wp,lp);
 }
@@ -841,14 +878,11 @@ void entry(void){
     if(!host || !overlay || !toast){MessageBoxW(NULL,L"Unable to initialize the capture windows.",title,MB_ICONERROR);ExitProcess(1);}
     gdiBaseline=GetGuiResources(GetCurrentProcess(),0);userBaseline=GetGuiResources(GetCurrentProcess(),1);
     if(wantTest){int code=wantTest==3?run_soak_test():wantTest==2?run_startup_test():run_selftest();CloseHandle(mutex);ExitProcess(code);}
-    if(!RegisterHotKey(host,1,MOD_CTRL_ALT_NOREPEAT,'S')){log_event("HOTKEY_REGISTER_FAILED");MessageBoxW(NULL,L"Ctrl+Alt+S is already in use. Close the conflicting program and restart EmoClip.",title,MB_ICONERROR);ExitProcess(2);}
-    log_event("HOTKEY_REGISTERED");
-    retryRegistered=RegisterHotKey(host,2,MOD_CTRL_ALT_NOREPEAT,'V');
-    log_event(retryRegistered?"RETRY_HOTKEY_REGISTERED":"RETRY_HOTKEY_UNAVAILABLE");
     tray.cbSize=sizeof(tray);tray.hWnd=host;tray.uID=1;tray.uFlags=1|2|4;tray.uCallbackMessage=WM_TRAY;tray.hIcon=small;
     const WCHAR *tip=L"EmoClip | Ctrl+Alt+S / retry from tray";for(int i=0;tip[i];i++)tray.szTip[i]=tip[i];
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
-    tray_restore();
+    tray_restore();hotkey_refresh();
+    if(!captureRegistered){log_event("HOTKEY_UNAVAILABLE_TRAY_MODE");show_toast(3,L"Capture hotkey unavailable | use tray",3000);}
     MSG msg;BOOL status=0;
     while(!closeRequested && (status=GetMessageW(&msg,NULL,0,0))>0){
         if(closeRequested)break;

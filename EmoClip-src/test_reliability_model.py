@@ -53,6 +53,11 @@ int main(void){
  now=2500;begin_copy();assert(pending);cancel_copy();assert(!pending&&!timer_live);copy_attempt();
  now=2600;cancel_inside=1;write_result=1;toast=0;begin_copy();assert(!pending&&!copyInProgress&&toast==0);cancel_inside=0;
  copyInProgress=1;int old=write_calls;begin_copy();copy_attempt();assert(old==write_calls);copyInProgress=0;
+ now=2700;write_result=-2;begin_copy();assert(pending&&timer_live&&attempts==1&&toast==2);
+ now=2750;copy_attempt();assert(pending&&attempts==2);
+ now=2800;copy_attempt();assert(!pending&&!timer_live&&attempts==3&&toast==3);
+ now=2900;begin_copy();assert(pending);now=2950;write_result=1;copy_attempt();assert(!pending&&toast==1);
+ now=3000;write_result=-1;begin_copy();assert(!pending&&!timer_live&&toast==3);
  cached=NULL;begin_copy();assert(toast==4&&!pending);
  puts("PASS: cursor failure/clamp, mouse ownership, 1000 stale timer events, retry success/timeout/cancel/timer failure/reentry (mock)");
 }
