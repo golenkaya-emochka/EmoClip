@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.7.2 - Lifecycle and Soak Validation
+- Defer destruction until outer message dispatch returns; guard input reentry and tray menu nesting.
+- Bound the diagnostic log to 1 MiB, reset with an explicit marker.
+- Log private committed memory and working set at resource audit points.
+- Add native non-destructive 2,000-cycle memory/GDI churn test and CI gate.
+- Add host regression for deferred close and bounded log behavior.
+
 ## 0.1.7.1 - Foundation Hardening
 - Validate mouse position, capture ownership, crop bounds and GDI flush.
 - Recover from invalid DIBV5 with a verified DIB-only clipboard write.

@@ -5,7 +5,7 @@ import subprocess, tempfile, os
 s=Path(__file__).with_name('EmoClip.c').read_text()
 cleanup=s[s.index('static void release_surface('):s.index('static void free_images(')]
 geometry=s[s.index('static int desktop_size_ok('):s.index('static int snapshot(')]
-tray_code=s[s.index('static void tray_try('):s.index('static void menu(')]
+tray_code=s[s.index('static void tray_try('):s.index('/* Destroy the host only')]
 prefix=r'''
 #include <assert.h>
 #include <stddef.h>

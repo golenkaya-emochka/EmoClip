@@ -1,4 +1,4 @@
-EmoClip v0.1.7.1 - Foundation Hardening (Windows 10/11 x64)
+EmoClip v0.1.7.2 - Lifecycle and Soak Validation (Windows 10/11 x64)
 
 Close the previous instance using its tray menu, then run EmoClip.exe.
 Ctrl+Alt+S: capture region; drag with LMB; release to copy.
@@ -33,7 +33,7 @@ The 0.1.4 dirty-rectangle renderer is retained; size label regions are also inva
 GDI can fail with exclusive fullscreen, HDR, protected or secure desktop content.
 Unsigned EXE; actual Windows execution is not available in the build environment.
 
-Diagnostic log: %TEMP%\EmoClip.log (reset each launch). Events, timestamps,
+Diagnostic log: %TEMP%\EmoClip.log (reset each launch and at 1 MiB, with LOG_RESET_SIZE_LIMIT marker). Events, timestamps,
 selected Win32 error codes, no screenshot pixels, input text or window titles.
 
 Optional native stress test: close EmoClip, then from PowerShell in its directory:
@@ -77,3 +77,21 @@ Exit 0 = hidden window initialization and synthetic GDI DIB drawing succeed;
 3 = failure; 4 = another instance running. Run with EmoClip closed.
 CI runs this test on a hosted Windows runner; it is not interactive UI validation.
 Linux reliability model: python3 test_reliability_model.py.
+
+Lifecycle hardening: host destruction is deferred until the outer message
+loop regains control, including close received during clipboard operations.
+Ignore nested hotkeys, tray input and timer work during critical UI operations
+or the tray menu. Timers resume normally after the menu closes. Private commit
+(PRIVATE_KIB) and resident working set (WORKING_SET_KIB) are sampled at resource
+audit points only; no idle timers or new DLL dependencies.
+
+Native non-destructive churn test (close EmoClip first):
+  Start-Process .\EmoClip.exe -ArgumentList '--soak-test' -Wait -PassThru
+  Get-Content "$env:TEMP\EmoClip.log" -Tail 16
+64 warmup cycles, then 2,000 synthetic GDI bitmap/DC and 1 MiB memory
+allocation/touch/free cycles (60 s loop budget), GDI/USER count equality,
+private commit growth <= 8 MiB, and a synchronous WM_CLOSE deferral check.
+Reports private commit and working set in KiB. Does not read the desktop or
+modify the clipboard. Exit codes: 0 pass, 3 failure, 4 another instance.
+This is a short native stress test, not proof of days-long leak-free use.
+Host lifecycle test: python3 test_lifecycle_model.py.

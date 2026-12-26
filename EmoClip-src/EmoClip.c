@@ -53,6 +53,7 @@ _Static_assert(sizeof(WNDCLASSEXW)==80 && sizeof(PAINTSTRUCT)==72 && sizeof(MSG)
 #define TIMER_TOAST 3
 #define TIMER_TRAY 4
 #define MAX_TRAY_RETRIES 20
+#define MAX_LOG_BYTES (1024LL*1024)
 #define MAX_DESKTOP_BYTES (384ULL*1024*1024)
 #define ID_RETRY 3
 #define MAX_IMAGE_BYTES (256ULL*1024*1024)
@@ -71,6 +72,7 @@ API void Sleep(DWORD);
 API DWORD GetTempPathW(DWORD,WCHAR*);
 API HANDLE CreateFileW(const WCHAR*,DWORD,DWORD,void*,DWORD,DWORD,HANDLE);
 API BOOL WriteFile(HANDLE,const void*,DWORD,DWORD*,void*);
+API BOOL GetFileSizeEx(HANDLE,long long*);
 API UPTR GetTickCount64(void);
 API BOOL QueryPerformanceCounter(long long*);
 API BOOL QueryPerformanceFrequency(long long*);
@@ -101,6 +103,9 @@ API BOOL TranslateMessage(const MSG*);
 API LRESULT DispatchMessageW(const MSG*);
 API void PostQuitMessage(int);
 API BOOL PostMessageW(HWND,UINT,WPARAM,LPARAM);
+API LRESULT SendMessageW(HWND,UINT,WPARAM,LPARAM);
+API BOOL EndMenu(void);
+API BOOL IsWindow(HWND);
 API int MessageBoxW(HWND,const WCHAR*,const WCHAR*,UINT);
 API HICON LoadIconW(HINSTANCE,const WCHAR*);
 API HANDLE LoadImageW(HINSTANCE,const WCHAR*,UINT,int,int,UINT);
@@ -146,6 +151,9 @@ API int SetBkMode(HDC,int);
 API HBRUSH CreateSolidBrush(DWORD);
 API DWORD GetGuiResources(HANDLE,DWORD);
 API HANDLE GetCurrentProcess(void);
+typedef struct { DWORD cb,PageFaultCount; SIZE_T PeakWorkingSetSize,WorkingSetSize,QuotaPeakPagedPoolUsage,QuotaPagedPoolUsage,QuotaPeakNonPagedPoolUsage,QuotaNonPagedPoolUsage,PagefileUsage,PeakPagefileUsage,PrivateUsage; } PROCESS_MEMORY_COUNTERS_EX;
+_Static_assert(sizeof(PROCESS_MEMORY_COUNTERS_EX)==80,"Win64 memory counters ABI");
+API BOOL K32GetProcessMemoryInfo(HANDLE,PROCESS_MEMORY_COUNTERS_EX*,DWORD);
 API HMENU CreatePopupMenu(void);
 API BOOL AppendMenuW(HMENU,UINT,UPTR,const WCHAR*);
 API BOOL DestroyMenu(HMENU);
@@ -187,6 +195,7 @@ static DwmAttributeFn dwmAttribute;
 static NOTIFYICONDATAW tray;
 static UINT taskbarCreated;
 static int trayRetries, captureQueued, placingOverlay, shuttingDown;
+static int closeRequested, menuActive, starting, finishing;
 static UPTR captureDue, toastDue;
 static long long qpcFrequency;
 static DWORD gdiBaseline,userBaseline;
@@ -195,8 +204,17 @@ static const WCHAR title[]=L"EmoClip";
 static WCHAR logpath[1024];
 static void log_event(const char *event){
     if(!logpath[0])return;
-    HANDLE f=CreateFileW(logpath,4,3,NULL,4,0x80,NULL);
+    HANDLE f=CreateFileW(logpath,0x84,3,NULL,4,0x80,NULL); /* append + read attributes */
     if(f==(HANDLE)-1)return;
+    long long size=0;
+    if(!GetFileSizeEx(f,&size) || size<0){CloseHandle(f);return;}
+    if(size>MAX_LOG_BYTES-160){
+        CloseHandle(f);
+        f=CreateFileW(logpath,0x40000000UL,3,NULL,2,0x80,NULL);
+        if(f==(HANDLE)-1)return;
+        static const char marker[]="0 LOG_RESET_SIZE_LIMIT\r\n";
+        DWORD written;WriteFile(f,marker,sizeof(marker)-1,&written,NULL);
+    }
     char line[160],rev[24]; unsigned n=0,k=0; UPTR t=GetTickCount64();
     do{rev[k++]=(char)('0'+t%10);t/=10;}while(t);
     while(k)line[n++]=rev[--k]; line[n++]=' ';
@@ -209,7 +227,7 @@ static void init_log(void){
     const WCHAR *name=L"EmoClip.log";while(*name)logpath[n++]=*name++;logpath[n]=0;
     HANDLE f=CreateFileW(logpath,0x40000000UL,3,NULL,2,0x80,NULL);
     if(f!=(HANDLE)-1)CloseHandle(f);
-    log_event("START v0.1.7.1");
+    log_event("START v0.1.7.2");
 }
 static void log_error(const char*,DWORD);
 static long long perf_now(void){long long t=0;return qpcFrequency>0 && QueryPerformanceCounter(&t)?t:0;}
@@ -224,6 +242,11 @@ static void audit_resources(void){
     DWORD g=GetGuiResources(GetCurrentProcess(),0),u=GetGuiResources(GetCurrentProcess(),1);
     log_error("GDI_COUNT",g);log_error("USER_COUNT",u);
     log_error("CACHE_BYTES",(DWORD)cachedBytes);
+    PROCESS_MEMORY_COUNTERS_EX memory;memory.cb=sizeof(memory);
+    if(K32GetProcessMemoryInfo(GetCurrentProcess(),&memory,sizeof(memory))){
+        log_error("PRIVATE_KIB",(DWORD)(memory.PrivateUsage/1024));
+        log_error("WORKING_SET_KIB",(DWORD)(memory.WorkingSetSize/1024));
+    }
     if(g>gdiBaseline)log_event("GDI_ABOVE_BASELINE");
     if(u>userBaseline)log_event("USER_ABOVE_BASELINE");
 }
@@ -243,6 +266,7 @@ static void free_images(void){
     frameOld=origOld=dimOld=NULL;framePixels=origPixels=dimPixels=NULL;
 }
 static void finish(void){
+    if(finishing)return;finishing=1;
     log_event("FINISH");
     dragging=0; windowPressed=0; precision=0; windowMode=0; active=0;
     if(GetCapture()==overlay && !ReleaseCapture())log_event("RELEASE_CAPTURE_FAILED");
@@ -251,7 +275,7 @@ static void finish(void){
     free_images();
     if(previous && ownedFocus) SetForegroundWindow(previous);
     previous=NULL;
-    audit_resources();
+    audit_resources();finishing=0;
 }
 static int clamp(int x,int max){return x<0?0:x>max?max:x;}
 static int cursor(POINT *p){
@@ -480,8 +504,8 @@ static int snapshot(void){
     drawn=(RECT){0,0,0,0};labelRect=drawn;
     return 1;
 }
-static void start(void){
-    if(copyInProgress || shuttingDown)return;
+static void start_impl(void){
+    if(copyInProgress || shuttingDown || closeRequested || finishing || menuActive)return;
     if(active){log_event("START_IGNORED_ACTIVE");return;}
     cancel_copy();hide_toast();
     log_event("CAPTURE_START");
@@ -501,6 +525,9 @@ static void start(void){
     SetFocus(overlay);
     InvalidateRect(overlay,NULL,0); UpdateWindow(overlay);
     log_event("OVERLAY_SHOWN");perf_log("CAPTURE_READY_US",t);
+}
+static void start(void){
+    if(starting)return;starting=1;start_impl();starting=0;
 }
 /* A pixel is either dimmed, original, or a white one-pixel border.
    Split the old/new rectangles at their inner and outer boundaries. Each
@@ -648,31 +675,44 @@ static void tray_try(void){
     }else if(trayRetries==1)log_event("TRAY_RETRY");
 }
 static void tray_restore(void){KillTimer(host,TIMER_TRAY);trayRetries=0;tray_try();}
+/* Destroy the host only from the outer message loop, never from a sent
+   message received during clipboard ownership transfer or a modal menu. */
+static void request_close(void){
+    closeRequested=1;
+    if(menuActive)EndMenu();
+    PostMessageW(host,0,0,0); /* wake GetMessage after a nonqueued WM_CLOSE */
+}
+static int input_blocked(void){return closeRequested || shuttingDown || menuActive || copyInProgress || starting || finishing;}
 static void menu(void){
+    if(input_blocked())return;
     POINT p;if(!GetCursorPos(&p)){log_event("TRAY_CURSOR_UNAVAILABLE");return;} HMENU h=CreatePopupMenu();if(!h)return;
     AppendMenuW(h,0,ID_CAPTURE,L"Capture region (Ctrl+Alt+S)");
     AppendMenuW(h,cached?0:3,ID_RETRY,retryRegistered?L"Copy last screenshot (Ctrl+Alt+V)":L"Copy last screenshot");
     AppendMenuW(h,0x800,0,NULL); AppendMenuW(h,0,ID_EXIT,L"Exit");
-    SetForegroundWindow(host);
-    UINT cmd=TrackPopupMenu(h,0x100|2|0x80,p.x,p.y,0,host,NULL);
-    DestroyMenu(h); PostMessageW(host,0,0,0);
-    if(cmd==ID_CAPTURE)queue_capture(); else if(cmd==ID_RETRY){cancel_capture_timer();if(active)finish();begin_copy();}else if(cmd==ID_EXIT)DestroyWindow(host);
+    menuActive=1;SetForegroundWindow(host);
+    UINT cmd=closeRequested?0:TrackPopupMenu(h,0x100|2|0x80,p.x,p.y,0,host,NULL);
+    DestroyMenu(h);menuActive=0;PostMessageW(host,0,0,0);
+    if(closeRequested)return;
+    if(cmd==ID_CAPTURE)queue_capture(); else if(cmd==ID_RETRY){cancel_capture_timer();if(active)finish();begin_copy();}else if(cmd==ID_EXIT)request_close();
 }
 static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
+    if(m==WM_CLOSE){request_close();return 0;}
+    if(closeRequested && m!=WM_DESTROY)return DefWindowProcW(hwnd,m,wp,lp);
     if(taskbarCreated && m==taskbarCreated){log_event("TASKBAR_CREATED");tray_restore();return 0;}
     switch(m){
-    case WM_HOTKEY:if(wp==1){
+    case WM_HOTKEY:if(input_blocked())return 0;if(wp==1){
         log_event("HOTKEY");cancel_capture_timer();
         if(active){log_event("HOTKEY_RECOVER_ACTIVE");finish();queue_capture();}
         else start();
     }else if(wp==2){log_event("HOTKEY_RETRY");cancel_capture_timer();if(active)finish();begin_copy();}return 0;
-    case WM_TRAY:if(lp==WM_RBUTTONUP || lp==WM_CONTEXTMENU)menu();else if(lp==WM_LBUTTONUP)queue_capture();return 0;
+    case WM_TRAY:if(input_blocked())return 0;if(lp==WM_RBUTTONUP || lp==WM_CONTEXTMENU)menu();else if(lp==WM_LBUTTONUP)queue_capture();return 0;
     case WM_POWERBROADCAST:
         if(wp==PBT_APMSUSPEND || wp==PBT_APMRESUMEAUTOMATIC){log_event(wp==PBT_APMSUSPEND?"POWER_SUSPEND":"POWER_RESUME");cancel_capture_timer();cancel_copy();if(active)finish();hide_toast();}
         return 1;
     case WM_DISPLAYCHANGE:log_event("DISPLAY_CHANGE");cancel_capture_timer();if(active)finish();hide_toast();return 0;
     case WM_DPICHANGED:log_event("HOST_DPI_CHANGE");cancel_capture_timer();if(active && !placingOverlay)finish();hide_toast();return 0;
     case WM_TIMER:
+        if(input_blocked())return 0;
         if(wp==TIMER_CAPTURE && captureQueued && GetTickCount64()>=captureDue){log_event("DELAYED_CAPTURE");cancel_capture_timer();start();}
         else if(wp==TIMER_COPY)copy_attempt();
         else if(wp==TIMER_TOAST && toastDue && GetTickCount64()>=toastDue)hide_toast();
@@ -687,16 +727,14 @@ static int arg_test_mode(void){
     const WCHAR *p=GetCommandLineW();int quoted=0;
     while(*p){if(*p==L'"')quoted=!quoted;else if(!quoted && (*p==L' '||*p==L'\t'))break;p++;}
     while(*p==L' '||*p==L'\t')p++;
-    const WCHAR *args[]={L"--self-test",L"--startup-test"};
-    for(int i=0;i<2;i++){
+    const WCHAR *args[]={L"--self-test",L"--startup-test",L"--soak-test"};
+    for(int i=0;i<3;i++){
         const WCHAR *q=p,*arg=args[i];while(*arg && *q==*arg){q++;arg++;}
         if(!*arg && (!*q || *q==L' ' || *q==L'\t'))return i+1;
     }
     return 0;
 }
-static int run_startup_test(void){
-    log_event("STARTUP_TEST_BEGIN");
-    DWORD before=GetGuiResources(GetCurrentProcess(),0);
+static int synthetic_surface(void){
     BITMAPINFO bi={{40,4,-4,1,32,0,0,0,0,0,0},{0}};
     DWORD *pixels=NULL;HDC dc=CreateCompatibleDC(NULL);
     HBITMAP bmp=dc?CreateDIBSection(dc,&bi,0,(void**)&pixels,NULL,0):NULL;
@@ -705,11 +743,52 @@ static int run_startup_test(void){
     if(ok){ok=PatBlt(dc,0,0,4,4,0x00ff0062UL) && GdiFlush();
         if(ok)for(int i=0;i<16;i++)if((pixels[i]&0xffffffUL)!=0xffffffUL)ok=0;
     }
-    release_surface(dc,bmp,old);
+    release_surface(dc,bmp,old);return ok;
+}
+static int run_startup_test(void){
+    log_event("STARTUP_TEST_BEGIN");
+    DWORD before=GetGuiResources(GetCurrentProcess(),0);
+    int ok=synthetic_surface();
     DWORD after=GetGuiResources(GetCurrentProcess(),0);
     log_error("STARTUP_GDI_BEFORE",before);log_error("STARTUP_GDI_AFTER",after);
     ok=ok && before==after;
     log_event(ok?"STARTUP_TEST_PASS":"STARTUP_TEST_FAIL");return ok?0:3;
+}
+static int soak_cycle(void){
+    if(!synthetic_surface())return 0;
+    HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,1024*1024);if(!h)return 0;
+    volatile BYTE *p=(volatile BYTE*)GlobalLock(h);
+    if(!p){GlobalFree(h);return 0;}
+    for(SIZE_T i=0;i<1024*1024;i+=4096)p[i]=(BYTE)(i>>12);
+    GlobalUnlock(h);return GlobalFree(h)==NULL;
+}
+static int memory_sample(PROCESS_MEMORY_COUNTERS_EX *p){
+    p->cb=sizeof(*p);return K32GetProcessMemoryInfo(GetCurrentProcess(),p,sizeof(*p));
+}
+static int run_soak_test(void){
+    log_event("SOAK_TEST_BEGIN");
+    int ok=1,cycles=0;
+    for(int i=0;i<64;i++)if(!soak_cycle()){ok=0;break;}
+    DWORD g0=GetGuiResources(GetCurrentProcess(),0),u0=GetGuiResources(GetCurrentProcess(),1);
+    PROCESS_MEMORY_COUNTERS_EX before,after;
+    if(!memory_sample(&before))ok=0;
+    UPTR deadline=GetTickCount64()+60000;
+    for(;ok && cycles<2000 && GetTickCount64()<deadline;cycles++)if(!soak_cycle()){ok=0;break;}
+    DWORD g1=GetGuiResources(GetCurrentProcess(),0),u1=GetGuiResources(GetCurrentProcess(),1);
+    log_error("SOAK_CYCLES",cycles);log_error("SOAK_GDI_BEFORE",g0);log_error("SOAK_GDI_AFTER",g1);
+    log_error("SOAK_USER_BEFORE",u0);log_error("SOAK_USER_AFTER",u1);
+    if(ok && memory_sample(&after)){
+        log_error("SOAK_PRIVATE_BEFORE_KIB",(DWORD)(before.PrivateUsage/1024));log_error("SOAK_PRIVATE_AFTER_KIB",(DWORD)(after.PrivateUsage/1024));
+        log_error("SOAK_WORKING_SET_BEFORE_KIB",(DWORD)(before.WorkingSetSize/1024));log_error("SOAK_WORKING_SET_AFTER_KIB",(DWORD)(after.WorkingSetSize/1024));
+        if(after.PrivateUsage>before.PrivateUsage && after.PrivateUsage-before.PrivateUsage>8ULL*1024*1024)ok=0;
+    }else ok=0;
+    /* A synchronous close while work is marked in flight must not destroy
+       the host. This exercises the real Win32 window procedure. */
+    copyInProgress=1;SendMessageW(host,WM_CLOSE,0,0);
+    int deferred=closeRequested && IsWindow(host);copyInProgress=0;
+    log_event(deferred?"SOAK_CLOSE_DEFERRED":"SOAK_CLOSE_FAILED");
+    ok=ok && cycles==2000 && g0==g1 && u0==u1 && deferred;
+    log_event(ok?"SOAK_TEST_PASS":"SOAK_TEST_FAIL");return ok?0:3;
 }
 static int run_selftest(void){
     selftest=1;log_event("SELFTEST_START");
@@ -761,7 +840,7 @@ void entry(void){
     toast=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|0x08000000|0x20,L"EmoClip.Toast",title,WS_POPUP,0,0,0,0,NULL,NULL,inst,NULL);
     if(!host || !overlay || !toast){MessageBoxW(NULL,L"Unable to initialize the capture windows.",title,MB_ICONERROR);ExitProcess(1);}
     gdiBaseline=GetGuiResources(GetCurrentProcess(),0);userBaseline=GetGuiResources(GetCurrentProcess(),1);
-    if(wantTest){int code=wantTest==2?run_startup_test():run_selftest();CloseHandle(mutex);ExitProcess(code);}
+    if(wantTest){int code=wantTest==3?run_soak_test():wantTest==2?run_startup_test():run_selftest();CloseHandle(mutex);ExitProcess(code);}
     if(!RegisterHotKey(host,1,MOD_CTRL_ALT_NOREPEAT,'S')){log_event("HOTKEY_REGISTER_FAILED");MessageBoxW(NULL,L"Ctrl+Alt+S is already in use. Close the conflicting program and restart EmoClip.",title,MB_ICONERROR);ExitProcess(2);}
     log_event("HOTKEY_REGISTERED");
     retryRegistered=RegisterHotKey(host,2,MOD_CTRL_ALT_NOREPEAT,'V');
@@ -770,7 +849,12 @@ void entry(void){
     const WCHAR *tip=L"EmoClip | Ctrl+Alt+S / retry from tray";for(int i=0;tip[i];i++)tray.szTip[i]=tip[i];
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     tray_restore();
-    MSG msg;BOOL status;while((status=GetMessageW(&msg,NULL,0,0))>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
-    if(status<0){log_error("MESSAGE_LOOP_FAILED",GetLastError());DestroyWindow(host);}
+    MSG msg;BOOL status=0;
+    while(!closeRequested && (status=GetMessageW(&msg,NULL,0,0))>0){
+        if(closeRequested)break;
+        TranslateMessage(&msg);DispatchMessageW(&msg);
+    }
+    if(status<0)log_error("MESSAGE_LOOP_FAILED",GetLastError());
+    if(IsWindow(host))DestroyWindow(host); /* outermost dispatch has returned */
     CloseHandle(mutex);ExitProcess(status<0?5:0);
 }
