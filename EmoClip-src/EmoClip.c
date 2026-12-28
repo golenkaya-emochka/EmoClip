@@ -84,6 +84,14 @@ API BOOL GlobalUnlock(HGLOBAL);
 API HGLOBAL GlobalFree(HGLOBAL);
 API SIZE_T GlobalSize(HGLOBAL);
 API WCHAR *GetCommandLineW(void);
+API DWORD GetModuleFileNameW(HINSTANCE,WCHAR*,DWORD);
+API UINT GetPrivateProfileIntW(const WCHAR*,const WCHAR*,int,const WCHAR*);
+API BOOL WritePrivateProfileStringW(const WCHAR*,const WCHAR*,const WCHAR*,const WCHAR*);
+API LONG RegOpenKeyExW(HANDLE,const WCHAR*,DWORD,DWORD,HANDLE*);
+API LONG RegQueryValueExW(HANDLE,const WCHAR*,DWORD*,DWORD*,BYTE*,DWORD*);
+API LONG RegSetValueExW(HANDLE,const WCHAR*,DWORD,DWORD,const BYTE*,DWORD);
+API LONG RegDeleteValueW(HANDLE,const WCHAR*);
+API LONG RegCloseKey(HANDLE);
 API BOOL SetProcessDPIAware(void);
 typedef BOOL (*SetDpiContextFn)(HANDLE);
 static void init_dpi(void){
@@ -151,6 +159,7 @@ API int DrawTextW(HDC,const WCHAR*,int,RECT*,UINT);
 API DWORD SetTextColor(HDC,DWORD);
 API int SetBkMode(HDC,int);
 API HBRUSH CreateSolidBrush(DWORD);
+API DWORD SetDCBrushColor(HDC,DWORD);
 API DWORD GetGuiResources(HANDLE,DWORD);
 API HANDLE GetCurrentProcess(void);
 typedef struct { DWORD cb,PageFaultCount; SIZE_T PeakWorkingSetSize,WorkingSetSize,QuotaPeakPagedPoolUsage,QuotaPagedPoolUsage,QuotaPeakNonPagedPoolUsage,QuotaNonPagedPoolUsage,PagefileUsage,PeakPagefileUsage,PrivateUsage; } PROCESS_MEMORY_COUNTERS_EX;
@@ -204,6 +213,17 @@ static UPTR captureDue, toastDue;
 static long long qpcFrequency;
 static DWORD gdiBaseline,userBaseline;
 static const WCHAR title[]=L"EmoClip";
+/* UI preferences are loaded once, written only on an explicit menu action. */
+static WCHAR configPath[1024];
+static unsigned theme=0,noticeMode=0,showSize=1;
+static const DWORD themeColors[]={0xe65cf5,0xa84bff,0xff85b0,0xffe6a0}; /* COLORREF */
+static const WCHAR *themeNames[]={L"Classic",L"Emo Pink",L"Violet",L"Ice"};
+#define ID_STARTUP 10
+#define ID_STARTUP_REMOVE 11
+#define ID_THEME_FIRST 20
+#define ID_NOTICE 30
+#define ID_SIZE 31
+
 /* Local diagnostic events only, no screenshot pixels, input text or window titles. */
 static WCHAR logpath[1024];
 static void log_event(const char *event){
@@ -431,10 +451,12 @@ static int write_clipboard(int guard){
 }
 static void append_w(WCHAR *dst,int *n,const WCHAR *s){while(*s && *n<98)dst[(*n)++]=*s++;dst[*n]=0;}
 static void append_num(WCHAR *dst,int *n,unsigned v){WCHAR rev[12];int k=0;do{rev[k++]=(WCHAR)(L'0'+v%10);v/=10;}while(v);while(k && *n<98)dst[(*n)++]=rev[--k];dst[*n]=0;}
+static DWORD accent_color(void){return themeColors[theme];}
 static void hide_toast(void){toastDue=0;if(toast){KillTimer(host,TIMER_TOAST);ShowWindow(toast,SW_HIDE);}}
-static const WCHAR *toast_title(void){switch(toastKind){case 1:return L"EmoClip | Copied";case 2:return L"EmoClip | Retrying";case 3:return L"EmoClip | Copy failed";default:return L"EmoClip | No selection";}}
+static const WCHAR *toast_title(void){switch(toastKind){case 1:return L"EmoClip | Copied";case 2:return L"EmoClip | Retrying";case 3:return L"EmoClip | Copy failed";case 5:return L"EmoClip | Settings";case 6:return L"EmoClip | Settings failed";default:return L"EmoClip | No selection";}}
 static void show_toast(int kind,const WCHAR *detail,UINT ms){
     if(selftest || !toast)return;
+    if(kind==1){if(noticeMode==2){hide_toast();return;}if(noticeMode==1)ms=2200;}
     toastKind=kind;int n=0;toastLine[0]=0;
     if(kind==1){append_num(toastLine,&n,cachedW);append_w(toastLine,&n,L" x ");append_num(toastLine,&n,cachedH);append_w(toastLine,&n,L" px | ");}
     append_w(toastLine,&n,detail);
@@ -477,7 +499,7 @@ static LRESULT toast_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     if(m==WM_ERASEBKGND)return 1;
     if(m==WM_PAINT){PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);
         if(dc){RECT r={0,0,290,66},stripe={0,0,4,66},top={15,7,280,30},bottom={15,31,280,60};
-            HBRUSH bg=CreateSolidBrush(0x23151b),accent=CreateSolidBrush(toastKind==1?0xe65cf5:toastKind==2?0x37b9f5:0x7777ff);
+            HBRUSH bg=CreateSolidBrush(0x23151b),accent=CreateSolidBrush((toastKind==1||toastKind==5)?accent_color():toastKind==2?0x37b9f5:0x7777ff);
             if(bg){FillRect(dc,&r,bg);DeleteObject(bg);}if(accent){FillRect(dc,&stripe,accent);DeleteObject(accent);}
             SetBkMode(dc,1);HGDIOBJ old=SelectObject(dc,GetStockObject(17));SetTextColor(dc,0xffffff);
             DrawTextW(dc,toast_title(),-1,&top,0x20|0x800);SetTextColor(dc,0xd5c3d9);DrawTextW(dc,toastLine,-1,&bottom,0x20|0x800|0x8000);
@@ -573,8 +595,17 @@ static void edges(RECT r,int *xs,int *nx,int *ys,int *ny){
 }
 static void compose_cell(HWND hwnd,RECT r,int state){
     if(state==2){
-        /* WHITENESS needs no source bitmap. */
-        PatBlt(frameDC,r.left,r.top,r.right-r.left,r.bottom-r.top,0x00ff0062UL);
+        /* Classic preserves the original one-operation white border. */
+        int colored=0;
+        if(theme){
+            HGDIOBJ old=SelectObject(frameDC,GetStockObject(18)); /* DC_BRUSH */
+            if(old && old!=(HGDIOBJ)-1){
+                DWORD prior=SetDCBrushColor(frameDC,accent_color());
+                if(prior!=0xffffffffUL){colored=PatBlt(frameDC,r.left,r.top,r.right-r.left,r.bottom-r.top,0x00f00021UL);SetDCBrushColor(frameDC,prior);}
+                SelectObject(frameDC,old);
+            }
+        }
+        if(!colored)PatBlt(frameDC,r.left,r.top,r.right-r.left,r.bottom-r.top,0x00ff0062UL);
     }else{
         BitBlt(frameDC,r.left,r.top,r.right-r.left,r.bottom-r.top,state?origDC:dimDC,r.left,r.top,SRCCOPY);
     }
@@ -600,7 +631,7 @@ static void update_selection(HWND hwnd,RECT next){
         POINT pt={vx+next.left,vy+next.top};MONITORINFO mi={sizeof(mi),{0,0,0,0},{0,0,0,0},0};
         if(GetMonitorInfoW(MonitorFromPoint(pt,2),&mi))bounds=local_rect(mi.rcMonitor);
     }
-    labelRect=place_label(next,bounds);
+    labelRect=showSize?place_label(next,bounds):(RECT){0,0,0,0};
     if(valid_rect(oldLabel))InvalidateRect(hwnd,&oldLabel,0);
     if(valid_rect(labelRect))InvalidateRect(hwnd,&labelRect,0);
     UpdateWindow(hwnd);
@@ -615,7 +646,7 @@ static void paint(HWND hwnd){
             WCHAR text[100];int n=0;text[0]=0;
             append_num(text,&n,drawn.right-drawn.left);append_w(text,&n,L" x ");append_num(text,&n,drawn.bottom-drawn.top);append_w(text,&n,L" px");
             FillRect(dc,&labelRect,(HBRUSH)GetStockObject(4));
-            HGDIOBJ old=SelectObject(dc,GetStockObject(17));SetBkMode(dc,1);SetTextColor(dc,0xe8a0f4);
+            HGDIOBJ old=SelectObject(dc,GetStockObject(17));SetBkMode(dc,1);SetTextColor(dc,theme?accent_color():0xe8a0f4);
             RECT tr=labelRect;DrawTextW(dc,text,-1,&tr,0x1|0x4|0x20|0x800);
             if(old && old!=(HGDIOBJ)-1)SelectObject(dc,old);
         }
@@ -686,6 +717,56 @@ static void queue_capture(void){
     cancel_capture_timer();captureQueued=1;captureDue=GetTickCount64()+180;
     if(!SetTimer(host,TIMER_CAPTURE,180,NULL)){captureQueued=0;log_event("CAPTURE_TIMER_FAILED");start();}
 }
+/* Personalization: no startup write occurs except via the visible tray menu. */
+static const WCHAR runKey[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const WCHAR runName[]=L"EmoClip";
+#define HKCU ((HANDLE)(LPARAM)(LONG)0x80000001UL)
+/* 0 absent, 1 current path, 2 stale/unrecognized value, -1 unavailable. */
+static int startup_command(WCHAR cmd[260]){
+    DWORD n=GetModuleFileNameW(NULL,cmd+1,257);
+    if(!n || n>=257)return 0;
+    cmd[0]=L'"';cmd[n+1]=L'"';cmd[n+2]=0;
+    return (int)n+3;
+}
+static int startup_state(void){
+    HANDLE key=NULL;WCHAR cmd[260],value[260];DWORD bytes=sizeof(value),type=0;
+    LONG rc=RegOpenKeyExW(HKCU,runKey,0,1,&key);
+    if(rc==2)return 0;if(rc)return -1;
+    rc=RegQueryValueExW(key,runName,NULL,&type,(BYTE*)value,&bytes);RegCloseKey(key);
+    if(rc==2)return 0;if(rc==234)return 2;if(rc)return -1;
+    if(type!=1 || bytes<2 || bytes>sizeof(value) || bytes%2 || value[bytes/2-1])return 2;
+    int n=startup_command(cmd);
+    return n && bytes==(DWORD)n*2 && equal_w(cmd,value)?1:2;
+}
+static int startup_change(int enable){
+    HANDLE key=NULL;WCHAR cmd[260];int n=enable?startup_command(cmd):0;
+    if(enable && !n){log_event("STARTUP_PATH_TOO_LONG");return 0;}
+    LONG rc=RegOpenKeyExW(HKCU,runKey,0,2,&key);
+    if(!enable && rc==2)return 1;
+    if(rc){log_error("STARTUP_OPEN_FAILED",(DWORD)rc);return 0;}
+    rc=enable?RegSetValueExW(key,runName,0,1,(const BYTE*)cmd,(DWORD)n*2):RegDeleteValueW(key,runName);
+    RegCloseKey(key);
+    if(rc && (enable || rc!=2)){log_error("STARTUP_WRITE_FAILED",(DWORD)rc);return 0;}
+    if(startup_state()!=(enable?1:0)){log_event("STARTUP_VERIFY_FAILED");return 0;}
+    log_event(enable?"STARTUP_ENABLED":"STARTUP_DISABLED");return 1;
+}
+static unsigned bounded_setting(unsigned value,unsigned max,unsigned fallback){return value<=max?value:fallback;}
+static void load_preferences(void){
+    DWORD n=GetModuleFileNameW(NULL,configPath,1024);
+    if(!n || n>=1024){configPath[0]=0;return;}
+    while(n && configPath[n-1]!=L'\\')n--;
+    const WCHAR file[]=L"EmoClip.ini";
+    if(!n || n+sizeof(file)/sizeof(WCHAR)>1024){configPath[0]=0;return;}
+    for(unsigned i=0;i<sizeof(file)/sizeof(WCHAR);i++)configPath[n+i]=file[i];
+    theme=bounded_setting(GetPrivateProfileIntW(L"Appearance",L"Theme",0,configPath),3,0);
+    noticeMode=bounded_setting(GetPrivateProfileIntW(L"Appearance",L"CopyNotification",0,configPath),2,0);
+    showSize=bounded_setting(GetPrivateProfileIntW(L"Appearance",L"ShowSize",1,configPath),1,1);
+}
+static int save_preference(const WCHAR *name,unsigned value){
+    WCHAR v[2]={(WCHAR)(L'0'+value),0};
+    if(configPath[0] && WritePrivateProfileStringW(L"Appearance",name,v,configPath))return 1;
+    log_event("PREFERENCE_SAVE_FAILED");return 0;
+}
 static void tray_try(void){
     if(shuttingDown)return;
     if(Shell_NotifyIconW(0,&tray) || Shell_NotifyIconW(1,&tray)){
@@ -724,12 +805,37 @@ static void menu(void){
     POINT p;if(!GetCursorPos(&p)){log_event("TRAY_CURSOR_UNAVAILABLE");return;} HMENU h=CreatePopupMenu();if(!h)return;
     AppendMenuW(h,0,ID_CAPTURE,captureRegistered?L"Capture region (Ctrl+Alt+S)":L"Capture region (hotkey unavailable)");
     AppendMenuW(h,cached?0:3,ID_RETRY,retryRegistered?L"Copy last screenshot (Ctrl+Alt+V)":L"Copy last screenshot");
+    AppendMenuW(h,0x800,0,NULL);
+    int startup=startup_state();
+    AppendMenuW(h,startup<0?3:startup==1?8:0,ID_STARTUP,startup==2?L"Update startup path":L"Start with Windows");
+    if(startup==2)AppendMenuW(h,0,ID_STARTUP_REMOVE,L"Remove old startup entry");
+    AppendMenuW(h,0x800,0,NULL);
+    HMENU appearance=CreatePopupMenu();
+    if(appearance){
+        for(unsigned i=0;i<4;i++)AppendMenuW(appearance,i==theme?8:0,ID_THEME_FIRST+i,themeNames[i]);
+        AppendMenuW(appearance,0x800,0,NULL);
+        AppendMenuW(appearance,showSize?8:0,ID_SIZE,L"Show selection size");
+        AppendMenuW(appearance,0,ID_NOTICE,noticeMode==0?L"Copy notification: normal":noticeMode==1?L"Copy notification: long":L"Copy notification: off");
+        if(!AppendMenuW(h,0x10,(UPTR)appearance,L"Appearance"))DestroyMenu(appearance);
+    }
     AppendMenuW(h,0x800,0,NULL); AppendMenuW(h,0,ID_EXIT,L"Exit");
     menuActive=1;SetForegroundWindow(host);
     UINT cmd=closeRequested?0:TrackPopupMenu(h,0x100|2|0x80,p.x,p.y,0,host,NULL);
     DestroyMenu(h);menuActive=0;PostMessageW(host,0,0,0);
     if(closeRequested)return;
     if(cmd==ID_CAPTURE)queue_capture(); else if(cmd==ID_RETRY){cancel_capture_timer();if(active)finish();begin_copy();}else if(cmd==ID_EXIT)request_close();
+    else if(cmd==ID_STARTUP || cmd==ID_STARTUP_REMOVE){
+        int enable=cmd==ID_STARTUP && startup!=1;
+        if(startup>=0 && startup_change(enable))show_toast(5,enable?L"Startup entry added":L"Startup entry removed",1800);
+        else show_toast(6,L"Startup change failed | see log",2500);
+    }else if((cmd>=ID_THEME_FIRST && cmd<ID_THEME_FIRST+4) || cmd==ID_NOTICE || cmd==ID_SIZE){
+        if(active)finish();hide_toast();
+        unsigned *setting=cmd==ID_NOTICE?&noticeMode:cmd==ID_SIZE?&showSize:&theme;
+        unsigned value=cmd==ID_NOTICE?(noticeMode+1)%3:cmd==ID_SIZE?!showSize:cmd-ID_THEME_FIRST;
+        const WCHAR *name=cmd==ID_NOTICE?L"CopyNotification":cmd==ID_SIZE?L"ShowSize":L"Theme";
+        if(save_preference(name,value))*setting=value;
+        else show_toast(6,L"Cannot save EmoClip.ini | unchanged",2500);
+    }
 }
 static LRESULT host_proc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     if(m==WM_CLOSE){request_close();return 0;}
@@ -878,6 +984,7 @@ void entry(void){
     if(!host || !overlay || !toast){MessageBoxW(NULL,L"Unable to initialize the capture windows.",title,MB_ICONERROR);ExitProcess(1);}
     gdiBaseline=GetGuiResources(GetCurrentProcess(),0);userBaseline=GetGuiResources(GetCurrentProcess(),1);
     if(wantTest){int code=wantTest==3?run_soak_test():wantTest==2?run_startup_test():run_selftest();CloseHandle(mutex);ExitProcess(code);}
+    load_preferences();
     tray.cbSize=sizeof(tray);tray.hWnd=host;tray.uID=1;tray.uFlags=1|2|4;tray.uCallbackMessage=WM_TRAY;tray.hIcon=small;
     const WCHAR *tip=L"EmoClip | Ctrl+Alt+S / retry from tray";for(int i=0;tip[i];i++)tray.szTip[i]=tip[i];
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");

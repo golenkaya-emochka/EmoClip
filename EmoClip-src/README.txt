@@ -1,4 +1,4 @@
-EmoClip v0.1.7.3 - Self-Healing Update (Windows 10/11 x64)
+EmoClip v0.1.8 - Personalization Update (Windows 10/11 x64)
 
 Close the previous instance using its tray menu, then run EmoClip.exe.
 Ctrl+Alt+S: capture region; drag with LMB; release to copy.
@@ -111,3 +111,22 @@ failed verification/SetClipboardData following mutation. RAM cache retained.
 Host fault-injection test: python3 test_self_healing_model.py. Models do not
 prove that all Windows API failures are recoverable; no process restart or
 recovery of screenshots after process exit.
+
+Personalization: right-click tray, choose Appearance. Classic retains the old
+white frame and pink toast; other themes color the frame and accent. Selection
+size can be hidden. Copy success notifications cycle normal (1000 ms), long
+(2200 ms), off; retry/failure notifications remain enabled. Preferences are
+read once at launch from EmoClip.ini beside the executable; menu changes are
+written immediately and a failed save leaves the in-memory setting unchanged.
+[Appearance] Theme=0..3, CopyNotification=0..2, ShowSize=0..1.
+
+Startup: explicit Start with Windows menu action only, never automatic on launch.
+Uses HKCU\Software\Microsoft\Windows\CurrentVersion\Run, value EmoClip,
+REG_SZ quoted full executable path (limited to the documented 260-character
+command line). Removes only that value on disable. A stale or malformed entry
+can be updated or removed. Registry access failures are reported. The standard
+Run key must exist and be writable. Windows Startup Apps can independently
+disable the entry; menu reflects registration, not that OS approval state.
+Use a permanent executable location before enabling; no service or task.
+New static dependency: Windows system advapi32.dll.
+Host mock test: python3 test_personalization_model.py.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 - Personalization Update
+- Explicit opt-in current-user startup toggle with path verification and stale-entry repair.
+- Four appearance themes, optional selection dimensions, and configurable copy success notification.
+- Portable INI preferences with bounded values and write-failure handling.
+- Mock startup/preferences regression; prior capture, clipboard and lifecycle tests retained.
+
 ## 0.1.7.3 - Self-Healing Update
 - Recover once from a transient snapshot API failure after successful cleanup; no retry on invalid geometry, topology changes, or failed cleanup.
 - Recover missing hotkeys with bounded retries and tray fallback; no idle polling.
