@@ -26,6 +26,8 @@ jobs:
         run: python3 EmoClip-src/test_self_healing_model.py
       - name: Startup and appearance regression
         run: python3 EmoClip-src/test_personalization_model.py
+      - name: Desktop tools geometry regression
+        run: python3 EmoClip-src/test_ui_model.py
       - name: Build Win64 EXE
         run: bash EmoClip-src/build.sh
       - uses: actions/upload-artifact@v4

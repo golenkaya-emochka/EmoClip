@@ -5,7 +5,7 @@ import subprocess, tempfile, os
 s=Path(__file__).with_name('EmoClip.c').read_text()
 cleanup=s[s.index('static int release_surface('):s.index('static void finish(')]
 snapshot=s[s.index('static int desktop_size_ok('):s.index('static void start_impl(')]
-hotkeys=s[s.index('static void hotkey_stop('):s.index('/* Destroy the host only')]
+hotkeys=s[s.index('static void hotkey_stop('):s.index('/* UI-only helpers')]
 prefix=r'''
 #include <assert.h>
 #include <stddef.h>

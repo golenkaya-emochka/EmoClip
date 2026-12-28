@@ -1,4 +1,4 @@
-EmoClip v0.1.8 - Personalization Update (Windows 10/11 x64)
+EmoClip v0.1.9 - Precision & Desktop Tools (Windows 10/11 x64)
 
 Close the previous instance using its tray menu, then run EmoClip.exe.
 Ctrl+Alt+S: capture region; drag with LMB; release to copy.
@@ -130,3 +130,17 @@ disable the entry; menu reflects registration, not that OS approval state.
 Use a permanent executable location before enabling; no service or task.
 New static dependency: Windows system advapi32.dll.
 Host mock test: python3 test_personalization_model.py.
+
+Desktop tools (0.1.9): in precision mode (Shift+release), press M to toggle
+an 8x lens; it follows the adjusted endpoint with arrow keys. The lens is
+placed within the endpoint monitor, reads the frozen original, and does not
+appear in the resulting crop. It is reset on cancellation/new capture. No
+additional timer or background rendering. Right-click tray, choose Pin last
+screenshot (EmoPin): one topmost resizable window holds an independent copy
+of the current cache (up to 32 MiB). A later capture does not replace the pin;
+choose the pin command again explicitly. Close with X, Esc or Close EmoPin
+from tray. A visible pin is part of the desktop and can appear in new captures.
+Settings... opens a native panel with startup, theme, size and notification
+controls. Changes use the same registry/INI opt-in paths as tray commands.
+System buttons and title bars follow Windows styling. Host test:
+python3 test_ui_model.py (20,000 geometry cases, not interactive UI validation).

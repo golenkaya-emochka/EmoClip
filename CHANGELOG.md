@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9 - Precision & Desktop Tools
+- Optional 8x pixel lens in precision mode (M), sampling the frozen original.
+- EmoPin: one independent resizable topmost screenshot, 32 MiB limit, explicit close.
+- Compact on-demand native settings window; tray controls and INI retained.
+- Host regression for lens geometry and aspect fit (20,000 cases); existing tests retained.
+
 ## 0.1.8 - Personalization Update
 - Explicit opt-in current-user startup toggle with path verification and stale-entry repair.
 - Four appearance themes, optional selection dimensions, and configurable copy success notification.
