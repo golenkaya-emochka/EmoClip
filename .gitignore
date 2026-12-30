@@ -3,6 +3,14 @@
 *.lib
 *.res
 *.log
+*.pdb
+*.dmp
+EmoClip.ini
+.env
+.env.*
 __pycache__/
+.vs/
+Thumbs.db
+.DS_Store
 /build/
 /dist/

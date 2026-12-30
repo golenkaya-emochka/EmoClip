@@ -1,53 +1,67 @@
+<img src="assets/emoclip.png" alt="EmoClip's pink broken-heart icon" width="96" align="right">
+
 # EmoClip
 
-Lightweight native Win32 screen capture utility for Windows 10/11 x64. No bloat, just clipping.
+A little screenshot tool for Windows. No bloat, just clipping.
 
-## Controls (v0.1.9)
+I started making EmoClip because the built-in screenshot shortcut didn't always work for me. I wanted something that would let me select a part of my screen, copy it and get back to whatever I was doing. A little bit of 2007 emo nostalgia made its way into the icon, too. Couldn't help myself, haha.
 
-- **Ctrl+Alt+S**: select a screen region; release the mouse button to copy.
-- **Shift + release**: hold the selection for precision adjustment. Arrows adjust the end point; Shift+arrows adjust the start point; Ctrl increases the step to 10 px. Enter confirms.
-- **Alt**: hold after releasing the capture hotkey to highlight a visible window; click to capture its visible desktop bounds.
-- **Ctrl+Alt+V**: copy the last screenshot again from RAM.
-- **Esc / right-click**: cancel.
-- **M in precision mode**: toggle the 8x pixel lens; arrows update the active endpoint.
-- **Pin last screenshot (EmoPin)** in the tray: open or replace one independent, always-on-top, resizable snapshot. Close it with the title-bar X or Esc.
+[**Download for Windows**](https://github.com/golenkaya-emochka/EmoClip/releases) · [Report a bug](https://github.com/golenkaya-emochka/EmoClip/issues) · [Changelog](CHANGELOG.md)
 
-If a hotkey is occupied, tray capture remains available and missing hotkeys are retried up to ten times. Opening the tray menu, Explorer restart or system resume starts a new bounded recovery cycle. EmoClip verifies clipboard writes, retries a busy clipboard without blocking the UI, retains the latest capture in RAM, and shows its own non-activating status notifications. No .NET, UWP, service, network or installation dependency. GDI capture of protected content, exclusive fullscreen and HDR may be limited. Window capture uses visible desktop pixels, not hidden window contents.
+## Getting started
 
-## Startup and appearance
+EmoClip is a portable Win32 application for Windows 10 and 11 (x64).
 
-Right-click the tray icon. **Start with Windows** explicitly adds or removes the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value named `EmoClip`. Disabled by default on a fresh install; launching the executable never creates the entry. Move the EXE only after disabling startup, or use **Update startup path** from its new location. Windows Startup Apps can independently disable a registered entry. No administrator privileges, service or scheduled task required.
+1. Download the Windows ZIP from Releases and extract it to a folder of your choice.
+2. Run `EmoClip.exe`. You'll find it in the system tray.
+3. Press **Ctrl + Alt + S**, drag to select an area, then release the mouse button.
+4. Paste your screenshot with **Ctrl + V**.
 
-**Appearance** offers Classic (original white border), Emo Pink, Violet and Ice themes, selection dimensions on/off, and a cycling success notification setting (normal 1 s, long 2.2 s, off). Retry/failure notifications remain visible. Changes are saved to `EmoClip.ini` beside the executable; a failed write leaves settings unchanged. Existing capture and clipboard behavior is preserved. Native Windows integration testing remains deferred; the new preference/startup tests use mocked API calls.
+No installer, .NET runtime or administrator rights are required. The executable is currently unsigned.
 
-**Settings...** opens an on-demand compact native panel for startup, theme, dimensions and copy notification. The original tray controls remain available. EmoPin retains a separate RAM copy (maximum 32 MiB), does not modify the clipboard, and is included in visible desktop captures if present. The lens reads the frozen original and is never burned into the crop. No additional DLLs or background timers.
+## Controls
 
-## Build and tests
+| Shortcut | Action |
+| --- | --- |
+| Ctrl + Alt + S | Capture a region |
+| Ctrl + Alt + V | Copy the last capture again |
+| Esc / right-click | Cancel a capture |
+| Shift + release mouse button | Keep the selection open for precise adjustment |
+| Arrow keys | Move the end point by one pixel |
+| Shift + arrow keys | Move the start point |
+| Ctrl + arrow keys | Adjust by ten pixels |
+| Enter | Confirm a precise selection |
+| M (precision mode) | Toggle the 8× pixel lens |
+| Hold Alt after the capture shortcut | Highlight a visible window; click to capture it |
 
-From the repository root on Linux with clang, lld-link and Python 3:
+You can also capture from the tray if the shortcut is already taken by another app.
+
+## A few things I added along the way
+
+- **Verified copying.** EmoClip checks the image after writing it to the clipboard. If the clipboard is temporarily busy, it retries for up to two seconds. The last capture stays in RAM so you can copy it again.
+- **Precise selection.** Live dimensions, keyboard adjustment and a pixel magnifier when you need them.
+- **EmoPin.** Right-click the tray icon to pin the last capture above other windows. Handy for comparing settings without switching back and forth.
+- **Appearance.** Four color themes, optional selection dimensions and adjustable success notifications. Preferences are stored in `EmoClip.ini` beside the executable.
+- **Start with Windows.** An optional tray setting, off by default. It registers EmoClip for your current Windows user; no service or scheduled task.
+
+If you decide to move or remove EmoClip, disable its startup option first. If you have already moved it, use **Update startup path** from the new location.
+
+## A few notes
+
+EmoClip does not send screenshots anywhere, and it does not automatically save them to disk. The most recent capture is kept in RAM until it is replaced or the app exits. Windows clipboard history and other applications can retain their own copies.
+
+The app captures visible desktop pixels using GDI. Exclusive fullscreen games, protected content and HDR may not capture correctly. A pinned image can appear in another screenshot if it is visible. The clipboard check confirms the write, but another app can still change the clipboard afterwards.
+
+## Build from source
+
+Written in C using native Win32 APIs. The build uses Clang, LLD and Python 3 on Linux; a Windows SDK is not required for this cross-build.
 
 ```sh
 bash EmoClip-src/build.sh
-python3 EmoClip-src/test_clipboard_model.py
-python3 EmoClip-src/test_precision_model.py
-python3 EmoClip-src/test_engineering_model.py
-python3 EmoClip-src/test_reliability_model.py
-python3 EmoClip-src/test_lifecycle_model.py
-python3 EmoClip-src/test_self_healing_model.py
-python3 EmoClip-src/test_personalization_model.py
-python3 EmoClip-src/test_ui_model.py
 ```
 
-The build produces `EmoClip.exe` in the repository root. See [the full documentation](EmoClip-src/README.txt) for diagnostics, limitations and the native Windows clipboard stress test. The tests exercise production functions against a host-side model; native Windows smoke tests run in CI with `--startup-test`. CI also runs `--soak-test` (2,000 synthetic GDI and memory churn cycles; no desktop or clipboard access). Full interactive capture, hotkeys and clipboard behavior still require a real desktop session.
+[Build and test workflow](.github/workflows/build.yml) · [Technical documentation](EmoClip-src/README.txt)
 
-## Roadmap
+The project has eight host-side regression tests and native Windows startup and resource-churn tests in CI. Full interactive desktop testing across Windows configurations is still a separate step. If you encounter a problem, the Windows build number, reproduction steps and relevant lines from `%TEMP%\EmoClip.log` are useful.
 
-- 0.1.7: engineering hardening (tray, display changes, resources, timings)
-- 0.1.7.1: failure paths, stale timers, power transitions, clipboard format fallback, native startup CI
-- 0.1.7.2: deferred close, reentry guards, bounded diagnostics, native memory/GDI churn CI
-- 0.1.7.3: bounded self-healing and fault injection
-- Next: clipboard formats and privacy controls
-- 0.1.8: opt-in startup and portable appearance settings
-- 0.1.9: optional pixel lens, single pinned snapshot and settings panel
-- Future: configurable hotkeys
-- 0.2.0: stability and compatibility validation
+This is my first public release of EmoClip. I hope it comes in handy for someone else, too. Thanks for giving it a try!
