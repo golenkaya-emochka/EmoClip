@@ -12,8 +12,8 @@ I started making EmoClip because the built-in screenshot shortcut didn't always 
 
 EmoClip is a portable Win32 application for Windows 10 and 11 (x64).
 
-1. Download the Windows ZIP from Releases and extract it to a folder of your choice.
-2. Run `EmoClip.exe`. You'll find it in the system tray.
+1. Download `EmoClip.exe` from [Releases](https://github.com/golenkaya-emochka/EmoClip/releases/latest) and put it in a folder of your choice.
+2. Run it. You'll find EmoClip in the system tray.
 3. Press **Ctrl + Alt + S**, drag to select an area, then release the mouse button.
 4. Paste your screenshot with **Ctrl + V**.
 
